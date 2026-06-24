@@ -1137,6 +1137,46 @@ def aggregate(records: list[dict[str, Any]], pricing: dict[str, Any]) -> dict[st
     }
 
 
+def _merge_daily_history(fresh: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
+    """High-water-mark merge of per-day aggregates so monotonic stats never shrink.
+
+    Each refresh recomputes the whole snapshot from whatever upstream logs are
+    *currently* readable. Those sources rotate, truncate, expire, or clear their
+    logs over time (Claude Code / Codex session JSONLs age out; the CC Switch proxy
+    DB can drop to zero rows), so a past day's recomputed total can come back LOWER
+    than what we recorded before. Token usage for a past day can only have happened;
+    it cannot un-happen. So for every date keep whichever snapshot reported the
+    larger ``total_tokens`` (today's row legitimately grows as the day goes on, so
+    max stays correct for the current day too), then recompute the headline totals
+    (cumulative tokens, cost, active_days) from the merged days. Without this, the
+    cumulative / active-day / goal-met counters drift DOWN over time as old logs
+    disappear. Mutates and returns ``fresh``.
+    """
+    prev_daily = {r.get("date"): r for r in (previous.get("daily") or []) if r.get("date")}
+    fresh_daily = {r.get("date"): r for r in (fresh.get("daily") or []) if r.get("date")}
+    merged: dict[str, dict[str, Any]] = {}
+    for date in set(prev_daily) | set(fresh_daily):
+        new_row = fresh_daily.get(date)
+        old_row = prev_daily.get(date)
+        if new_row is None:
+            merged[date] = old_row
+        elif old_row is None:
+            merged[date] = new_row
+        else:
+            new_tok = int(new_row.get("total_tokens", 0))
+            old_tok = int(old_row.get("total_tokens", 0))
+            # Keep the whole row (tools breakdown + cost) from the larger side so
+            # the per-tool figures stay consistent with the chosen total.
+            merged[date] = new_row if new_tok >= old_tok else old_row
+    daily_rows = [merged[d] for d in sorted(merged)]
+    fresh["daily"] = daily_rows
+    totals = fresh.setdefault("totals", {})
+    totals["tokens"] = sum(int(r.get("total_tokens", 0)) for r in daily_rows)
+    totals["cost"] = round(sum(float(r.get("cost", 0.0)) for r in daily_rows), 2)
+    totals["active_days"] = len([r for r in daily_rows if int(r.get("total_tokens", 0)) > 0])
+    return fresh
+
+
 # ---------------------------------------------------------------------------
 # Daily rhythm (hourly token buckets + pattern classification)
 # Ported from macOS 0.1.42 (RhythmAccumulator / DailyRhythm / RhythmTag) so the
@@ -1374,6 +1414,15 @@ def collect_all(settings: dict[str, Any] | None = None) -> dict[str, Any]:
     cc_switch_meta = _annotate_cc_switch_meta(cc_switch_meta, dedup)
     result = aggregate(dedup["records"], pricing)
     result["rhythms"] = compute_rhythms(dedup["records"])
+    # Preserve historical per-day aggregates. A pure recompute-from-current-logs
+    # makes cumulative / active-day / goal-met counts shrink as upstream logs
+    # rotate or expire (e.g. the CC Switch proxy DB dropping to zero rows). Merge
+    # against the last persisted snapshot, high-water-mark per day, so those stats
+    # stay monotonic. Best-effort: never let a read/merge error break collection.
+    try:
+        _merge_daily_history(result, load_snapshot_safe())
+    except Exception:
+        pass
     result["sources"] = {
         "Codex": codex_meta,
         "Claude Code": claude_meta,
