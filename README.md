@@ -27,6 +27,15 @@ SmartScreen may warn on first run: **More info → Run anyway**.)
 
 ## What's new (synced from macOS)
 
+- **0.1.44** *(Windows-only)* — **Lifetime stats no longer shrink.** Cumulative tokens,
+  active days, and goal-met (达标) days are now monotonic. TokenStep rebuilds its snapshot
+  from whatever AI logs are *currently* on disk each refresh; as Claude Code / Codex
+  sessions rotate or expire (and if the CC Switch proxy DB is cleared), past days used to
+  lose tokens — so 累计 and 达标天数 could drift *down* over time even as 活跃天数 rose.
+  The collector now keeps a per-day **high-water-mark** against the last saved snapshot
+  (a past day's usage can't un-happen; today's row still grows normally), so those counters
+  only ever go up. Note: this preserves history from now on — totals already eroded before
+  upgrading can't be recovered (no historical backup existed).
 - **0.1.43** *(Windows-only)* — **Yesterday AI Rhythm share card**, ported from the
   macOS 0.1.42 rhythm card. The tray gains **复制昨日节奏图** and **保存昨日节奏图…**:
   TokenStep buckets yesterday's tokens into 24 hourly slots, classifies the day's
