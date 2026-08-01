@@ -10,7 +10,7 @@ toward a token goal, and keeps a local history dashboard.
 
 This is the Windows port of the macOS TokenStep menu-bar app. It reuses the same
 cross-platform collector logic and matches the same data format, so the two stay
-in sync conceptually. **Kept in sync through macOS v0.1.42.**
+in sync conceptually. **Kept in sync through macOS v0.1.45.**
 
 > **Credit & thanks:** This is a community **Windows port** of
 > [TokenStep](https://github.com/Backtthefuture/TokenStep) (macOS) by **AI产品黄叔
@@ -27,6 +27,29 @@ SmartScreen may warn on first run: **More info → Run anyway**.)
 
 ## What's new (synced from macOS)
 
+- **0.1.45** — Synced with the macOS 0.1.43–0.1.45 line, **collector parity**.
+  **Codex token counts are recalibrated.** Codex writes a *running total* for each
+  session; TokenStep used to add up the per-turn `last_token_usage` numbers instead,
+  which drifts from the session's own totals whenever an event repeats, the counter
+  restarts, or a subagent thread inherits its parent's totals. It now takes the
+  difference between consecutive running totals, skips the "context window" marker
+  events, and only counts a restart when the log corroborates it — so a forked
+  subagent no longer re-counts everything its parent had already used. On upgrade the
+  Codex history is recomputed once (on this developer's data: **-0.56%**); Claude Code
+  days are untouched, and the 0.1.44 high-water-mark protection still guards every
+  source whose logs have since rotated away. **Cached input is no longer counted or
+  billed twice:** input tokens are now normalised to one meaning across sources
+  (inclusive of cache reads/writes), which also corrects CC Switch proxy rows for
+  Codex/Gemini traffic, where the cached portion was already inside the reported
+  input. **Corrected Claude Opus cost estimate** ($5/$25 per 1M in/out, cache
+  $6.25/$0.5 — was $15/$75/$18.75/$1.5); your `config\pricing.json` is migrated
+  automatically unless you edited those rates yourself. **Fewer wrong dedup matches:**
+  a CC Switch row is only treated as a duplicate of a native log record when they
+  share a request id, or share a session *and* match on time/model/tokens — matching
+  token counts alone used to be enough, which could delete genuinely concurrent
+  requests. Ambiguous matches are now left alone. The rest of the macOS line (Agent
+  activity views, Token Island polish, quota-refresh fixes) is native-UI only and
+  doesn't apply to this tray port.
 - **0.1.44** *(Windows-only)* — **Lifetime stats no longer shrink.** Cumulative tokens,
   active days, and goal-met (达标) days are now monotonic. TokenStep rebuilds its snapshot
   from whatever AI logs are *currently* on disk each refresh; as Claude Code / Codex

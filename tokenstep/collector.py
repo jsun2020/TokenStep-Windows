@@ -23,11 +23,21 @@ from typing import Any
 
 from . import paths
 
-# Bump when the cached record shape changes, to invalidate old caches.
-# v4 matches macOS 0.1.42 (CollectorCache.currentVersion = 4): forces a one-time
-# re-parse so cached records carry the new identity fields (request/session/
-# response ids) needed for cross-source (native vs CC Switch proxy) dedup.
-CACHE_VERSION = 4
+# Codex token accounting revision (macOS 0.1.45). Bumped whenever the way Codex
+# usage is derived changes in a way that makes previously stored totals stale.
+# rev 8 = cumulative ``total_token_usage`` deltas (replacing per-event
+# ``last_token_usage`` summing), with fork-anchor inheritance, counter-reset
+# handling and context-window sentinel skipping.
+CODEX_ACCOUNTING_REVISION = 8
+
+# The revision assumed for a snapshot written before the field existed (matches
+# macOS DataService.legacyCodexAccountingRevision).
+LEGACY_CODEX_ACCOUNTING_REVISION = 5
+
+# Bump when the cached record shape changes, to invalidate old caches. macOS ties
+# the cache version to the accounting revision (CollectorCache.currentVersion =
+# codexAccountingRevision), so a revision bump forces a one-time re-parse.
+CACHE_VERSION = CODEX_ACCOUNTING_REVISION
 
 # Green "step" identity, matching the macOS SwiftUI app
 # (tokenGreen / tokenGreenDark, GitHub-contribution greens).
@@ -42,8 +52,26 @@ TOOL_COLORS = {
     "Gemini via CC Switch": "#2C8C7C",
 }
 
+# Bumped when the shipped default rates change. The live
+# %APPDATA%\TokenStep\config\pricing.json is user-editable and wins over these
+# defaults, so a rate fix here is inert until the live file is migrated
+# (see migrate_pricing_table).
+PRICING_REVISION = 2
+
+# Rates that revision 1 shipped. Only entries still matching these are refreshed
+# on migration, so a user's own edits are never overwritten.
+_LEGACY_PRICING_RATES: dict[str, dict[str, float]] = {
+    "claude-opus": {
+        "input_usd_per_1m": 15.0,
+        "output_usd_per_1m": 75.0,
+        "cache_creation_usd_per_1m": 18.75,
+        "cache_read_usd_per_1m": 1.5,
+    },
+}
+
 DEFAULT_PRICING: dict[str, Any] = {
     "notes": "Rough local estimates only. Edit these numbers for bill-like cost tracking.",
+    "revision": PRICING_REVISION,
     "default_total_usd_per_1m": 1.0,
     "tools": {
         "Codex": {"total_usd_per_1m": 1.0},
@@ -62,11 +90,12 @@ DEFAULT_PRICING: dict[str, Any] = {
         },
         "gpt-5": {"total_usd_per_1m": 1.0},
         "gpt-5-codex": {"total_usd_per_1m": 1.0},
+        # macOS 0.1.43 corrected the Opus estimate (was 15 / 75 / 18.75 / 1.5).
         "claude-opus": {
-            "input_usd_per_1m": 15.0,
-            "output_usd_per_1m": 75.0,
-            "cache_creation_usd_per_1m": 18.75,
-            "cache_read_usd_per_1m": 1.5,
+            "input_usd_per_1m": 5.0,
+            "output_usd_per_1m": 25.0,
+            "cache_creation_usd_per_1m": 6.25,
+            "cache_read_usd_per_1m": 0.5,
         },
         "claude-sonnet": {
             "input_usd_per_1m": 3.0,
@@ -187,41 +216,104 @@ def empty_usage() -> dict[str, int]:
     }
 
 
-def normalize_usage(raw: dict[str, Any] | None) -> dict[str, int]:
-    usage = empty_usage()
-    if not isinstance(raw, dict):
-        return usage
-    aliases = {
-        "input": "input_tokens",
-        "output": "output_tokens",
-        "cached": "cache_read_input_tokens",
-        "thoughts": "reasoning_output_tokens",
-        "total": "total_tokens",
-        "input_tokens": "input_tokens",
-        "output_tokens": "output_tokens",
-        "cache_creation_input_tokens": "cache_creation_input_tokens",
-        "cache_read_input_tokens": "cache_read_input_tokens",
-        "cached_input_tokens": "cache_read_input_tokens",
-        "reasoning_output_tokens": "reasoning_output_tokens",
-        "total_tokens": "total_tokens",
+def _int_value(value: Any) -> int:
+    try:
+        return int(float(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _first_present(raw: dict[str, Any], keys: tuple[str, ...]) -> int:
+    """First key that exists in ``raw``, as a non-negative int (macOS ``value``)."""
+    for key in keys:
+        if key in raw:
+            return max(0, _int_value(raw[key]))
+    return 0
+
+
+def canonical_usage_counts(
+    raw_input_tokens: int,
+    output_tokens: int,
+    cache_creation_input_tokens: int = 0,
+    cache_read_input_tokens: int = 0,
+    reasoning_output_tokens: int = 0,
+    *,
+    input_includes_cached_tokens: bool,
+    explicit_total_tokens: int | None = None,
+    explicit_total_is_authoritative: bool = False,
+) -> dict[str, int]:
+    """One canonical shape for every source (macOS 0.1.45 canonicalUsageCounts).
+
+    ``input_tokens`` always ends up INCLUSIVE of the cache buckets, so the total
+    is simply input + output. Sources that report input exclusive of cache (the
+    Anthropic schema) get the cache buckets folded in; sources that already
+    include them (Codex) are left alone. Reasoning tokens are a subset of output
+    and are therefore never added on top -- the pre-0.1.45 total summed every
+    bucket, which double-counted cached input and reasoning.
+    """
+    raw_input = max(0, raw_input_tokens)
+    output = max(0, output_tokens)
+    cache_creation = max(0, cache_creation_input_tokens)
+    cache_read = max(0, cache_read_input_tokens)
+    reasoning = max(0, reasoning_output_tokens)
+    input_tokens = raw_input + (
+        0 if input_includes_cached_tokens else cache_creation + cache_read
+    )
+    derived_total = input_tokens + output
+    explicit_total = max(0, explicit_total_tokens or 0)
+    if explicit_total_is_authoritative and explicit_total > 0:
+        total = explicit_total
+    else:
+        total = derived_total if derived_total > 0 else explicit_total
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output,
+        "cache_creation_input_tokens": cache_creation,
+        "cache_read_input_tokens": cache_read,
+        "reasoning_output_tokens": reasoning,
+        "total_tokens": total,
     }
-    for key, value in raw.items():
-        mapped = aliases.get(key)
-        if not mapped:
-            continue
-        try:
-            usage[mapped] += int(value or 0)
-        except Exception:
-            pass
-    if usage["total_tokens"] <= 0:
-        usage["total_tokens"] = (
-            usage["input_tokens"]
-            + usage["output_tokens"]
-            + usage["cache_creation_input_tokens"]
-            + usage["cache_read_input_tokens"]
-            + usage["reasoning_output_tokens"]
-        )
-    return usage
+
+
+def normalize_usage(raw: dict[str, Any] | None) -> dict[str, int]:
+    """Anthropic-style usage (input excludes the cache buckets)."""
+    if not isinstance(raw, dict):
+        return empty_usage()
+    explicit_total = None
+    for key in ("total_tokens", "total"):
+        if key in raw:
+            explicit_total = max(0, _int_value(raw[key]))
+            break
+    return canonical_usage_counts(
+        _first_present(raw, ("input_tokens", "input")),
+        _first_present(raw, ("output_tokens", "output")),
+        _first_present(raw, ("cache_creation_input_tokens",)),
+        _first_present(raw, ("cache_read_input_tokens", "cached_input_tokens", "cached")),
+        _first_present(raw, ("reasoning_output_tokens", "reasoning_tokens", "thoughts")),
+        input_includes_cached_tokens=False,
+        explicit_total_tokens=explicit_total,
+    )
+
+
+def normalize_codex_usage(raw: dict[str, Any] | None) -> dict[str, int]:
+    """Codex usage: input already includes cached reads and the total is authoritative."""
+    if not isinstance(raw, dict):
+        return empty_usage()
+    explicit_total = None
+    for key in ("total_tokens", "total"):
+        if key in raw:
+            explicit_total = max(0, _int_value(raw[key]))
+            break
+    return canonical_usage_counts(
+        _first_present(raw, ("input_tokens", "input")),
+        _first_present(raw, ("output_tokens", "output")),
+        _first_present(raw, ("cache_creation_input_tokens", "cache_write_input_tokens")),
+        _first_present(raw, ("cached_input_tokens", "cache_read_input_tokens", "cached")),
+        _first_present(raw, ("reasoning_output_tokens", "reasoning_tokens", "thoughts")),
+        input_includes_cached_tokens=True,
+        explicit_total_tokens=explicit_total,
+        explicit_total_is_authoritative=True,
+    )
 
 
 def add_usage(a: dict[str, int], b: dict[str, int]) -> dict[str, int]:
@@ -250,14 +342,64 @@ def load_pricing() -> dict[str, Any]:
     return DEFAULT_PRICING
 
 
+def migrate_pricing_table(pricing: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Refresh shipped rates the user never touched. Returns (table, changed).
+
+    The live pricing file is authoritative at runtime, so correcting a default
+    rate in code does nothing for existing installs. Bring stale entries forward
+    on a revision bump, but only where the stored rates still match exactly what
+    the previous revision shipped -- anything the user edited is left alone.
+    """
+    if not isinstance(pricing, dict):
+        # Unreadable shape: fall back to a fresh copy of the shipped defaults.
+        return json.loads(json.dumps(DEFAULT_PRICING)), True
+    try:
+        revision = int(pricing.get("revision", 1) or 1)
+    except (TypeError, ValueError):
+        revision = 1
+    if revision >= PRICING_REVISION:
+        return pricing, False
+
+    migrated = json.loads(json.dumps(pricing))
+    models = migrated.get("models")
+    if not isinstance(models, dict):
+        models = {}
+        migrated["models"] = models
+    for name, legacy_rates in _LEGACY_PRICING_RATES.items():
+        current = models.get(name)
+        default_rates = DEFAULT_PRICING["models"].get(name)
+        if default_rates is None:
+            continue
+        if current is None or current == legacy_rates:
+            models[name] = dict(default_rates)
+    migrated["revision"] = PRICING_REVISION
+    return migrated, True
+
+
 def ensure_pricing_file() -> None:
-    """Write the default pricing table on first run so users can edit it."""
-    if paths.PRICING_JSON.exists():
-        return
+    """Write the default pricing table on first run, and migrate stale rates."""
     paths.ensure_dirs()
+    if not paths.PRICING_JSON.exists():
+        try:
+            paths.PRICING_JSON.write_text(
+                json.dumps(DEFAULT_PRICING, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        return
+
+    try:
+        with paths.PRICING_JSON.open("r", encoding="utf-8") as f:
+            current = json.load(f)
+    except Exception:
+        return
+    migrated, changed = migrate_pricing_table(current)
+    if not changed:
+        return
     try:
         paths.PRICING_JSON.write_text(
-            json.dumps(DEFAULT_PRICING, ensure_ascii=False, indent=2),
+            json.dumps(migrated, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     except Exception:
@@ -282,16 +424,24 @@ def estimate_cost(usage: dict[str, int], tool: str, model: str, pricing: dict[st
     if not rates:
         rates = {"total_usd_per_1m": pricing.get("default_total_usd_per_1m", 0)}
 
+    # Since macOS 0.1.45 input_tokens is INCLUSIVE of both cache buckets (see
+    # canonical_usage_counts), so every per-part formula bills the uncached
+    # remainder at the input rate and the cache buckets at their own rates.
+    # Reasoning tokens are a subset of output and are never billed separately.
+    cached = max(0, usage.get("cache_read_input_tokens", 0))
+    cache_creation = max(0, usage.get("cache_creation_input_tokens", 0))
+    uncached_input = max(0, usage.get("input_tokens", 0) - cached - cache_creation)
+    output = max(0, usage.get("output_tokens", 0))
+
     # OpenAI-style per-part pricing (mirrors macOS openAICostByParts, used for
-    # Codex GPT-5.x). OpenAI reports input_tokens *inclusive* of cached reads, so
-    # cached tokens are subtracted from input and billed at the cached rate.
+    # Codex GPT-5.x): cache writes are billed as ordinary input.
     if "openai_input_usd_per_1m" in rates:
-        cached = max(0, usage.get("cache_read_input_tokens", 0))
-        uncached_input = max(0, usage.get("input_tokens", 0) - cached)
-        cache_creation = usage.get("cache_creation_input_tokens", 0)
-        output = usage.get("output_tokens", 0) + usage.get("reasoning_output_tokens", 0)
+        input_rate = float(rates.get("openai_input_usd_per_1m", 0))
+        if not (uncached_input or cached or cache_creation or output):
+            # Delta records whose bucket split was unusable carry a total only.
+            return usage.get("total_tokens", 0) / 1_000_000 * input_rate
         return (
-            (uncached_input + cache_creation) / 1_000_000 * float(rates.get("openai_input_usd_per_1m", 0))
+            (uncached_input + cache_creation) / 1_000_000 * input_rate
             + cached / 1_000_000 * float(rates.get("openai_cached_input_usd_per_1m", 0))
             + output / 1_000_000 * float(rates.get("openai_output_usd_per_1m", 0))
         )
@@ -300,17 +450,12 @@ def estimate_cost(usage: dict[str, int], tool: str, model: str, pricing: dict[st
         return usage.get("total_tokens", 0) / 1_000_000 * float(rates.get("total_usd_per_1m", 0))
 
     total = 0.0
-    total += usage.get("input_tokens", 0) / 1_000_000 * float(rates.get("input_usd_per_1m", 0))
-    total += usage.get("output_tokens", 0) / 1_000_000 * float(rates.get("output_usd_per_1m", 0))
-    total += usage.get("cache_creation_input_tokens", 0) / 1_000_000 * float(
+    total += uncached_input / 1_000_000 * float(rates.get("input_usd_per_1m", 0))
+    total += output / 1_000_000 * float(rates.get("output_usd_per_1m", 0))
+    total += cache_creation / 1_000_000 * float(
         rates.get("cache_creation_usd_per_1m", rates.get("input_usd_per_1m", 0))
     )
-    total += usage.get("cache_read_input_tokens", 0) / 1_000_000 * float(
-        rates.get("cache_read_usd_per_1m", 0)
-    )
-    total += usage.get("reasoning_output_tokens", 0) / 1_000_000 * float(
-        rates.get("reasoning_usd_per_1m", rates.get("output_usd_per_1m", 0))
-    )
+    total += cached / 1_000_000 * float(rates.get("cache_read_usd_per_1m", 0))
     return total
 
 
@@ -357,19 +502,30 @@ def _too_old(path: str, cutoff: float | None) -> bool:
     return meta[1] < cutoff
 
 
-def load_cache() -> dict[str, Any]:
+def load_cache_state() -> tuple[dict[str, Any], int | None]:
+    """Load the file cache, reporting the revision it was written by if stale.
+
+    A cache written by an older accounting revision is discarded (its parsed
+    records are no longer how we count), and the old revision is returned so the
+    caller can tell that this run is a recalibration rather than a normal refresh.
+    """
+    empty = {"version": CACHE_VERSION, "files": {}}
     try:
         with paths.COLLECTOR_CACHE_JSON.open("r", encoding="utf-8") as f:
             cache = json.load(f)
-        if (
-            isinstance(cache, dict)
-            and cache.get("version") == CACHE_VERSION
-            and isinstance(cache.get("files"), dict)
-        ):
-            return cache
     except Exception:
-        pass
-    return {"version": CACHE_VERSION, "files": {}}
+        return empty, None
+    if not isinstance(cache, dict) or not isinstance(cache.get("files"), dict):
+        return empty, None
+    version = cache.get("version")
+    if version == CACHE_VERSION:
+        return cache, None
+    stale = version if isinstance(version, int) and version < CACHE_VERSION else None
+    return empty, stale
+
+
+def load_cache() -> dict[str, Any]:
+    return load_cache_state()[0]
 
 
 def save_cache(cache: dict[str, Any]) -> None:
@@ -382,19 +538,51 @@ def save_cache(cache: dict[str, Any]) -> None:
         pass
 
 
-def cached_records(cache: dict[str, Any], path: str, tool: str) -> list[dict[str, Any]] | None:
-    meta = _file_meta(path)
-    if not meta:
+def _content_fingerprint(path: str, size: int) -> str | None:
+    """FNV-1a over the size plus the first and last 4KB (macOS contentFingerprint).
+
+    Size + mtime alone can miss an in-place rewrite that keeps both; sampling the
+    ends makes a stale cache hit far less likely for a few bytes of reading.
+    """
+    chunk_size = 4096
+    fnv_offset = 14695981039346656037
+    fnv_prime = 1099511628211
+    mask = 0xFFFFFFFFFFFFFFFF
+    digest = fnv_offset
+
+    def include(data: bytes) -> None:
+        nonlocal digest
+        for byte in data:
+            digest = ((digest ^ byte) * fnv_prime) & mask
+
+    try:
+        with open(path, "rb") as f:
+            include(int(max(0, size)).to_bytes(8, "little", signed=False))
+            include(f.read(chunk_size))
+            if size > chunk_size:
+                f.seek(size - chunk_size)
+                include(f.read(chunk_size))
+    except (OSError, OverflowError):
         return None
+    return f"{digest:016x}"
+
+
+def _cache_entry_fresh(entry: dict[str, Any] | None, path: str, tool: str) -> bool:
+    meta = _file_meta(path)
+    if not meta or not entry or entry.get("tool") != tool:
+        return False
+    if entry.get("size") != meta[0]:
+        return False
+    if abs(float(entry.get("mtime", -1.0)) - meta[1]) >= 0.001:
+        return False
+    return entry.get("fingerprint") == _content_fingerprint(path, meta[0])
+
+
+def cached_records(cache: dict[str, Any], path: str, tool: str) -> list[dict[str, Any]] | None:
     entry = cache["files"].get(path)
-    if (
-        entry
-        and entry.get("tool") == tool
-        and entry.get("size") == meta[0]
-        and abs(float(entry.get("mtime", -1.0)) - meta[1]) < 0.001
-    ):
-        return entry.get("records") or []
-    return None
+    if not _cache_entry_fresh(entry, path, tool):
+        return None
+    return entry.get("records") or []
 
 
 def store_records(cache: dict[str, Any], path: str, tool: str, records: list[dict[str, Any]]) -> None:
@@ -406,12 +594,489 @@ def store_records(cache: dict[str, Any], path: str, tool: str, records: list[dic
         "size": meta[0],
         "mtime": meta[1],
         "records": records,
+        "fingerprint": _content_fingerprint(path, meta[0]),
+    }
+
+
+def cached_codex_scan(cache: dict[str, Any], path: str) -> dict[str, Any] | None:
+    entry = cache["files"].get(path)
+    if not _cache_entry_fresh(entry, path, "Codex"):
+        return None
+    scan = entry.get("codex_scan")
+    return scan if isinstance(scan, dict) else None
+
+
+def store_codex_scan(
+    cache: dict[str, Any], path: str, scan: dict[str, Any], meta: tuple[int, float]
+) -> None:
+    """Cache a session scan, but only if the file still looks exactly as scanned.
+
+    A session file being appended to while we read it would otherwise be cached
+    in a truncated state and never re-read (its mtime/size having moved on).
+    """
+    current = _file_meta(path)
+    if not current or current != meta:
+        return
+    fingerprint = _content_fingerprint(path, current[0])
+    final = _file_meta(path)
+    if not final or final != current:
+        return
+    cache["files"][path] = {
+        "tool": "Codex",
+        "size": final[0],
+        "mtime": final[1],
+        "records": [],
+        "codex_scan": scan,
+        "fingerprint": fingerprint,
     }
 
 
 # ---------------------------------------------------------------------------
 # Data sources
 # ---------------------------------------------------------------------------
+
+
+_CODEX_LINE_MARKERS = ("session_meta", "turn_context", "token_count")
+
+
+def _usage_fingerprint(usage: dict[str, int]) -> str:
+    return ":".join(
+        str(usage.get(key, 0))
+        for key in (
+            "total_tokens",
+            "input_tokens",
+            "cache_read_input_tokens",
+            "output_tokens",
+            "reasoning_output_tokens",
+            "cache_creation_input_tokens",
+        )
+    )
+
+
+def _codex_diagnostics() -> dict[str, int]:
+    return {
+        "raw_records": 0,
+        "exact_records": 0,
+        "legacy_records": 0,
+        "duplicate_records": 0,
+        "counter_resets": 0,
+        "inherited_records": 0,
+        "inherited_tokens": 0,
+        "skipped_records": 0,
+        "unknown_breakdown_records": 0,
+    }
+
+
+def _codex_parent_session_id(payload: dict[str, Any] | None) -> str | None:
+    """Session this one was forked/spawned from, if any."""
+    if not isinstance(payload, dict):
+        return None
+    source = payload.get("source")
+    if isinstance(source, dict):
+        subagent = source.get("subagent")
+        if isinstance(subagent, dict):
+            thread_spawn = subagent.get("thread_spawn")
+            if isinstance(thread_spawn, dict):
+                parent = _nonempty(thread_spawn.get("parent_thread_id"))
+                if parent:
+                    return parent
+    return _first_nonempty(payload.get("parent_thread_id"), payload.get("forked_from_id"))
+
+
+def scan_codex_session_file(path: str) -> dict[str, Any] | None:
+    """Read one Codex session log into a compact, cacheable scan.
+
+    Only the three line kinds that carry accounting data are parsed
+    (session_meta / turn_context / token_count); everything else -- prompts,
+    responses, tool output -- is skipped without being deserialized.
+    """
+    canonical_session_id: str | None = None
+    created_at: str | None = None
+    parent_session_id: str | None = None
+    current_model = "unknown"
+    events: list[dict[str, Any]] = []
+    relevant_line_number = 0
+
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not any(marker in line for marker in _CODEX_LINE_MARKERS):
+                    continue
+                relevant_line_number += 1
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                payload = obj.get("payload")
+                obj_type = obj.get("type")
+
+                if obj_type == "session_meta" and canonical_session_id is None:
+                    session_id = _nonempty((payload or {}).get("id")) if isinstance(payload, dict) else None
+                    if session_id:
+                        canonical_session_id = session_id
+                        created_at = _first_nonempty(
+                            obj.get("timestamp"),
+                            (payload or {}).get("timestamp") if isinstance(payload, dict) else None,
+                        )
+                        parent_session_id = _codex_parent_session_id(payload)
+                if obj_type == "turn_context" and isinstance(payload, dict):
+                    current_model = model_key(payload.get("model") or current_model)
+                if obj_type != "event_msg" or not isinstance(payload, dict):
+                    continue
+                if payload.get("type") != "token_count":
+                    continue
+                info = payload.get("info")
+                if not isinstance(info, dict):
+                    continue
+
+                cumulative_raw = info.get("total_token_usage")
+                last_raw = info.get("last_token_usage")
+                events.append(
+                    {
+                        "timestamp": _nonempty(obj.get("timestamp")),
+                        "model": current_model,
+                        "cumulative_present": "total_token_usage" in info,
+                        "cumulative": (
+                            normalize_codex_usage(cumulative_raw)
+                            if isinstance(cumulative_raw, dict)
+                            else None
+                        ),
+                        "last": (
+                            normalize_codex_usage(last_raw) if isinstance(last_raw, dict) else None
+                        ),
+                        "model_context_window": _int_value(info.get("model_context_window")),
+                        "line_number": relevant_line_number,
+                    }
+                )
+    except OSError:
+        return None
+
+    return {
+        "canonical_session_id": canonical_session_id or Path(path).stem,
+        "created_at": created_at,
+        "parent_session_id": parent_session_id,
+        "source_path": path,
+        "events": events,
+    }
+
+
+def _stable_codex_scan(path: str) -> tuple[dict[str, Any], bool, tuple[int, float]] | None:
+    """Scan plus a flag for whether the file held still while we read it."""
+    before = _file_meta(path)
+    if not before:
+        return None
+    scan = scan_codex_session_file(path)
+    if scan is None:
+        return None
+    after = _file_meta(path)
+    if not after:
+        return None
+    return scan, before == after, after
+
+
+def _codex_fork_anchor(
+    scan: dict[str, Any], scans_by_session: dict[str, dict[str, Any]]
+) -> dict[str, int] | None:
+    """The parent's cumulative counter at the moment this session forked off it.
+
+    A forked/subagent session inherits its parent's running totals, so its first
+    cumulative reading is not all new usage. Anchoring at the parent's last
+    reading before the fork keeps the inherited part from being counted twice.
+    """
+    parent_id = scan.get("parent_session_id")
+    if not parent_id:
+        return None
+    parent = scans_by_session.get(parent_id)
+    if not parent:
+        return None
+    child_created_at = parse_iso(scan.get("created_at"))
+    if not child_created_at:
+        return None
+
+    anchor: dict[str, int] | None = None
+    for event in parent.get("events") or []:
+        if not event.get("cumulative_present"):
+            continue
+        usage = event.get("cumulative")
+        if not usage or usage.get("total_tokens", 0) <= 0:
+            continue
+        timestamp = parse_iso(event.get("timestamp"))
+        if not timestamp or timestamp > child_created_at:
+            continue
+        anchor = usage
+    return anchor
+
+
+def _codex_breakdown_consistent(usage: dict[str, int], total: int) -> bool:
+    """True when the per-bucket split can actually add up to ``total``."""
+    values = [
+        usage.get("input_tokens", 0),
+        usage.get("output_tokens", 0),
+        usage.get("cache_creation_input_tokens", 0),
+        usage.get("cache_read_input_tokens", 0),
+        usage.get("reasoning_output_tokens", 0),
+    ]
+    if any(value < 0 for value in values):
+        return False
+    if usage.get("input_tokens", 0) + usage.get("output_tokens", 0) != total:
+        return False
+    if (
+        usage.get("cache_creation_input_tokens", 0) + usage.get("cache_read_input_tokens", 0)
+        > usage.get("input_tokens", 0)
+    ):
+        return False
+    return usage.get("reasoning_output_tokens", 0) <= usage.get("output_tokens", 0)
+
+
+def _codex_context_window_sentinel(event: dict[str, Any]) -> bool:
+    """A 'here is the context window' event, not real usage.
+
+    Codex emits a token_count whose cumulative total equals the model context
+    window with every bucket zeroed. Treating that as a counter reset would
+    invent a whole context window of tokens.
+    """
+    current = event.get("cumulative")
+    if not current:
+        return False
+    if any(
+        current.get(key, 0) != 0
+        for key in (
+            "input_tokens",
+            "output_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+            "reasoning_output_tokens",
+        )
+    ):
+        return False
+    last_total = (event.get("last") or {}).get("total_tokens", 0)
+    window = event.get("model_context_window", 0)
+    return last_total == 0 and window > 0 and current.get("total_tokens", 0) == window
+
+
+def _codex_credible_reset(
+    index: int,
+    events: list[dict[str, Any]],
+    current: dict[str, int],
+    previous: dict[str, int],
+) -> bool:
+    """Did the session's counter genuinely restart, or is this reading garbage?
+
+    A real restart is corroborated either by the event's own last_token_usage
+    matching the new total, or by the counter continuing to climb from the new
+    (lower) base afterwards.
+    """
+    last = events[index].get("last")
+    current_total = current.get("total_tokens", 0)
+    if (
+        last
+        and last.get("total_tokens", 0) == current_total
+        and _codex_breakdown_consistent(last, current_total)
+    ):
+        return True
+    for candidate in events[index + 1 :]:
+        if not candidate.get("cumulative_present"):
+            continue
+        nxt = candidate.get("cumulative")
+        if not nxt or nxt.get("total_tokens", 0) <= 0:
+            continue
+        next_total = nxt["total_tokens"]
+        if next_total == current_total:
+            continue
+        return next_total > current_total and next_total < previous.get("total_tokens", 0)
+    return False
+
+
+def _codex_increment_usage(
+    current: dict[str, int],
+    previous: dict[str, int] | None,
+    last: dict[str, int] | None,
+    total: int,
+) -> tuple[dict[str, int], bool]:
+    """Split one delta into buckets, falling back to a total-only record."""
+    if (
+        last
+        and last.get("total_tokens", 0) == total
+        and _codex_breakdown_consistent(last, total)
+    ):
+        result = dict(last)
+        result["total_tokens"] = total
+        return result, True
+
+    base = previous or empty_usage()
+    keys = (
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "reasoning_output_tokens",
+    )
+    if any(current.get(key, 0) < base.get(key, 0) for key in keys):
+        unknown = empty_usage()
+        unknown["total_tokens"] = total
+        return unknown, False
+
+    result = {key: current.get(key, 0) - base.get(key, 0) for key in keys}
+    result["total_tokens"] = total
+    if not _codex_breakdown_consistent(result, total):
+        unknown = empty_usage()
+        unknown["total_tokens"] = total
+        return unknown, False
+    return result, True
+
+
+def _codex_usage_record(
+    scan: dict[str, Any],
+    event: dict[str, Any],
+    day: str,
+    usage: dict[str, int],
+    request_id: str,
+    data_source: str,
+) -> dict[str, Any]:
+    return {
+        "date": day,
+        "timestamp": event.get("timestamp"),
+        "tool": "Codex",
+        "model": event.get("model") or "unknown",
+        "usage": usage,
+        "source": "codex-rollout",
+        "request_id": request_id,
+        "session_id": scan.get("canonical_session_id"),
+        "source_path": scan.get("source_path"),
+        "line_number": event.get("line_number"),
+        "data_source": data_source,
+    }
+
+
+def codex_delta_records(
+    scan: dict[str, Any],
+    parent_anchor: dict[str, int] | None,
+    seen_request_ids: set[str],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Turn one session's cumulative readings into per-turn usage records.
+
+    Codex reports ``total_token_usage`` as a running total for the session, so
+    each turn's usage is the difference between consecutive readings. Summing
+    ``last_token_usage`` instead (what this port did before macOS 0.1.45) drifts
+    from the session's own totals whenever events repeat, the counter restarts,
+    or a subagent session inherits its parent's totals.
+    """
+    events: list[dict[str, Any]] = scan.get("events") or []
+    diagnostics = _codex_diagnostics()
+    diagnostics["raw_records"] = len(events)
+    records: list[dict[str, Any]] = []
+    session_id = scan.get("canonical_session_id") or ""
+
+    if not any(event.get("cumulative_present") for event in events):
+        # Older sessions only ever reported per-turn usage.
+        for event in events:
+            usage = event.get("last")
+            timestamp = event.get("timestamp")
+            day = date_from_iso(timestamp)
+            if not usage or usage.get("total_tokens", 0) <= 0 or not timestamp or not day:
+                diagnostics["skipped_records"] += 1
+                continue
+            request_id = f"codex:legacy:{session_id}:{timestamp}:{_usage_fingerprint(usage)}"
+            if request_id in seen_request_ids:
+                diagnostics["duplicate_records"] += 1
+                continue
+            seen_request_ids.add(request_id)
+            records.append(
+                _codex_usage_record(
+                    scan, event, day, usage, request_id, "codex_last_usage_legacy_estimate"
+                )
+            )
+            diagnostics["legacy_records"] += 1
+            if not _codex_breakdown_consistent(usage, usage["total_tokens"]):
+                diagnostics["unknown_breakdown_records"] += 1
+        return records, diagnostics
+
+    start_index = 0
+    previous: dict[str, int] | None = None
+    if parent_anchor and parent_anchor.get("total_tokens", 0) > 0:
+        anchor_index = next(
+            (
+                i
+                for i, event in enumerate(events)
+                if event.get("cumulative_present") and event.get("cumulative") == parent_anchor
+            ),
+            None,
+        )
+        if anchor_index is not None:
+            previous = parent_anchor
+            start_index = anchor_index + 1
+            diagnostics["inherited_records"] = len(
+                [e for e in events[: anchor_index + 1] if e.get("cumulative_present")]
+            )
+            diagnostics["inherited_tokens"] = parent_anchor["total_tokens"]
+
+    epoch = 0
+    for index in range(start_index, len(events)):
+        event = events[index]
+        if not event.get("cumulative_present"):
+            diagnostics["skipped_records"] += 1
+            continue
+        current = event.get("cumulative")
+        timestamp = event.get("timestamp")
+        day = date_from_iso(timestamp)
+        if not current or current.get("total_tokens", 0) <= 0 or not timestamp or not day:
+            diagnostics["skipped_records"] += 1
+            continue
+
+        current_total = current["total_tokens"]
+        is_reset = False
+        if previous is not None:
+            previous_total = previous.get("total_tokens", 0)
+            if current_total == previous_total:
+                diagnostics["duplicate_records"] += 1
+                continue
+            if current_total > previous_total:
+                delta_total = current_total - previous_total
+            elif _codex_context_window_sentinel(event):
+                diagnostics["skipped_records"] += 1
+                continue
+            elif _codex_credible_reset(index, events, current, previous):
+                epoch += 1
+                diagnostics["counter_resets"] += 1
+                delta_total = current_total
+                is_reset = True
+            else:
+                diagnostics["skipped_records"] += 1
+                continue
+        else:
+            delta_total = current_total
+
+        if delta_total <= 0:
+            continue
+        usage, known_breakdown = _codex_increment_usage(
+            current, None if is_reset else previous, event.get("last"), delta_total
+        )
+        request_id = f"codex:cumulative:{session_id}:{epoch}:{current_total}"
+        if request_id in seen_request_ids:
+            diagnostics["duplicate_records"] += 1
+            previous = current
+            continue
+        seen_request_ids.add(request_id)
+        records.append(
+            _codex_usage_record(
+                scan,
+                event,
+                day,
+                usage,
+                request_id,
+                "codex_total_usage_delta"
+                if known_breakdown
+                else "codex_total_usage_delta_unknown_breakdown",
+            )
+        )
+        diagnostics["exact_records"] += 1
+        if not known_breakdown:
+            diagnostics["unknown_breakdown_records"] += 1
+        previous = current
+
+    return records, diagnostics
 
 
 def collect_codex(
@@ -428,75 +1093,89 @@ def collect_codex(
         candidates.extend(glob.glob(pattern, recursive=True))
 
     paths_list = [p for p in sorted(set(candidates)) if not _too_old(p, modified_since)]
-    records: list[dict[str, Any]] = []
-    seen: set[tuple[Any, ...]] = set()
+    scans: list[dict[str, Any]] = []
 
     for path in paths_list:
         live_paths.add(path)
-        cached = cached_records(cache, path, "Codex")
+        cached = cached_codex_scan(cache, path)
         if cached is not None:
-            records.extend(cached)
+            scans.append(cached)
             continue
 
-        file_records: list[dict[str, Any]] = []
-        session_id = Path(path).stem
-        current_model = "unknown"
-        event_index = 0
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        obj = json.loads(line)
-                    except Exception:
-                        continue
-                    payload = obj.get("payload") if isinstance(obj, dict) else None
-                    if obj.get("type") == "session_meta" and isinstance(payload, dict):
-                        session_id = payload.get("id") or session_id
-                    if obj.get("type") == "turn_context" and isinstance(payload, dict):
-                        current_model = model_key(payload.get("model") or current_model)
-                    if obj.get("type") != "event_msg" or not isinstance(payload, dict):
-                        continue
-                    if payload.get("type") != "token_count":
-                        continue
-                    info = payload.get("info") or {}
-                    usage = normalize_usage(info.get("last_token_usage"))
-                    if usage["total_tokens"] <= 0:
-                        continue
-                    event_index += 1
-                    timestamp = obj.get("timestamp")
-                    day = date_from_iso(timestamp)
-                    if not day:
-                        continue
-                    dedupe_key = (session_id, timestamp, event_index, usage["total_tokens"])
-                    if dedupe_key in seen:
-                        continue
-                    seen.add(dedupe_key)
-                    file_records.append(
-                        {
-                            "date": day,
-                            "timestamp": timestamp,
-                            "tool": "Codex",
-                            "model": current_model,
-                            "usage": usage,
-                            "source": "codex-rollout",
-                            "session_id": session_id,
-                        }
-                    )
-        except Exception:
-            # Don't cache a partial/failed read; try again next refresh.
+        result = _stable_codex_scan(path)
+        if result is None:
             continue
+        scan, is_stable, meta = result
+        if not is_stable:
+            retry = _stable_codex_scan(path)
+            if retry is not None:
+                scan, is_stable, meta = retry
+        scans.append(scan)
+        if is_stable:
+            store_codex_scan(cache, path, scan, meta)
 
-        store_records(cache, path, "Codex", file_records)
-        records.extend(file_records)
+    scans_by_session: dict[str, dict[str, Any]] = {}
+    for scan in scans:
+        scans_by_session.setdefault(scan.get("canonical_session_id") or "", scan)
+
+    records: list[dict[str, Any]] = []
+    diagnostics = _codex_diagnostics()
+    seen_request_ids: set[str] = set()
+    for scan in sorted(scans, key=lambda s: s.get("source_path") or ""):
+        anchor = _codex_fork_anchor(scan, scans_by_session)
+        scan_records, scan_diagnostics = codex_delta_records(scan, anchor, seen_request_ids)
+        records.extend(scan_records)
+        for key, value in scan_diagnostics.items():
+            diagnostics[key] += value
 
     if records:
-        return records, {"status": "ok", "files": len(paths_list), "records": len(records)}
+        return records, _codex_source_meta(records, diagnostics, len(paths_list))
 
     fallback_records = collect_codex_from_threads()
     return fallback_records, {
         "status": "fallback_threads" if fallback_records else "missing",
         "files": len(paths_list),
         "records": len(fallback_records),
+        "accounting_revision": CODEX_ACCOUNTING_REVISION,
+    }
+
+
+def _codex_source_meta(
+    records: list[dict[str, Any]], diagnostics: dict[str, int], files: int
+) -> dict[str, Any]:
+    breakdown = empty_usage()
+    for record in records:
+        add_usage(breakdown, record["usage"])
+    uncached_input = max(
+        0,
+        breakdown["input_tokens"]
+        - breakdown["cache_read_input_tokens"]
+        - breakdown["cache_creation_input_tokens"],
+    )
+    return {
+        "status": "ok",
+        "files": files,
+        "records": len(records),
+        "raw_records": diagnostics["raw_records"],
+        "deduped_records": diagnostics["duplicate_records"] + diagnostics["inherited_records"],
+        "skipped_records": diagnostics["skipped_records"],
+        "strategy": "total_token_usage_delta_v6_with_legacy_fallback",
+        "exact_records": diagnostics["exact_records"],
+        "legacy_records": diagnostics["legacy_records"],
+        "duplicate_records": diagnostics["duplicate_records"],
+        "counter_resets": diagnostics["counter_resets"],
+        "inherited_records": diagnostics["inherited_records"],
+        "inherited_tokens": diagnostics["inherited_tokens"],
+        "unknown_breakdown_records": diagnostics["unknown_breakdown_records"],
+        "accounting_revision": CODEX_ACCOUNTING_REVISION,
+        "token_breakdown": {
+            "processed_tokens": breakdown["total_tokens"],
+            "input_tokens": breakdown["input_tokens"],
+            "cached_input_tokens": breakdown["cache_read_input_tokens"],
+            "uncached_input_tokens": uncached_input,
+            "output_tokens": breakdown["output_tokens"],
+            "reasoning_tokens": breakdown["reasoning_output_tokens"],
+        },
     }
 
 
@@ -737,6 +1416,10 @@ def _cc_switch_query(available: set[str]) -> str:
     rid_expr = "request_id" if "request_id" in available else "null"
     sid_expr = "session_id" if "session_id" in available else "null"
     ds_expr = "data_source" if "data_source" in available else "null"
+    # How input_tokens should be read for cache-inclusive app types (macOS 0.1.45).
+    semantics_expr = (
+        "coalesce(input_token_semantics, 0)" if "input_token_semantics" in available else "0"
+    )
 
     return f"""
     select
@@ -745,6 +1428,7 @@ def _cc_switch_query(available: set[str]) -> str:
         {rid_expr} as request_id,
         {sid_expr} as session_id,
         {ds_expr} as data_source,
+        {semantics_expr} as input_token_semantics,
         {model_expr},
         coalesce(input_tokens, 0) as input_tokens,
         coalesce(output_tokens, 0) as output_tokens,
@@ -762,6 +1446,43 @@ def _cc_switch_query(available: set[str]) -> str:
         ) > 0
     {order}
     """
+
+
+# app_types whose proxy rows report input_tokens INCLUSIVE of the cache buckets.
+_CC_SWITCH_CACHE_INCLUSIVE_APP_TYPES = {"codex", "gemini", "grokbuild"}
+
+
+def cc_switch_fresh_input_tokens(
+    raw_input_tokens: int,
+    cache_read_tokens: int,
+    cache_creation_tokens: int,
+    app_type: str | None,
+    input_token_semantics: int,
+) -> int:
+    """Input tokens with any cached portion removed (macOS 0.1.45).
+
+    CC Switch has shipped three different meanings for input_tokens on
+    cache-inclusive app types, flagged by input_token_semantics. Counting the
+    cache buckets on top of an already-inclusive input would double-count them.
+    """
+    raw_input = max(0, raw_input_tokens)
+    cache_read = max(0, cache_read_tokens)
+    cache_creation = max(0, cache_creation_tokens)
+    normalized = (app_type or "").strip().lower()
+    if normalized not in _CC_SWITCH_CACHE_INCLUSIVE_APP_TYPES:
+        return raw_input
+
+    if input_token_semantics == 2:
+        # FRESH: input already excludes both cache buckets.
+        return raw_input
+    if input_token_semantics == 1 and raw_input >= cache_read + cache_creation:
+        # TOTAL: input includes both cache buckets.
+        return raw_input - cache_read - cache_creation
+    if input_token_semantics == 0 and raw_input >= cache_read:
+        # LEGACY: cache reads were included, cache writes were separate.
+        return raw_input - cache_read
+    # Malformed or future semantics stay conservative instead of going negative.
+    return raw_input
 
 
 def collect_cc_switch_proxy(
@@ -807,16 +1528,22 @@ def collect_cc_switch_proxy(
             day = date_from_epoch(row["created_at"])
             if not day:
                 continue
-            usage = empty_usage()
-            usage["input_tokens"] = int(row["input_tokens"] or 0)
-            usage["output_tokens"] = int(row["output_tokens"] or 0)
-            usage["cache_read_input_tokens"] = int(row["cache_read_tokens"] or 0)
-            usage["cache_creation_input_tokens"] = int(row["cache_creation_tokens"] or 0)
-            usage["total_tokens"] = (
-                usage["input_tokens"]
-                + usage["output_tokens"]
-                + usage["cache_read_input_tokens"]
-                + usage["cache_creation_input_tokens"]
+            app_type = row["app_type"]
+            cache_read_tokens = _int_value(row["cache_read_tokens"])
+            cache_creation_tokens = _int_value(row["cache_creation_tokens"])
+            fresh_input_tokens = cc_switch_fresh_input_tokens(
+                _int_value(row["input_tokens"]),
+                cache_read_tokens,
+                cache_creation_tokens,
+                app_type,
+                _int_value(row["input_token_semantics"]),
+            )
+            usage = canonical_usage_counts(
+                fresh_input_tokens,
+                _int_value(row["output_tokens"]),
+                cache_creation_tokens,
+                cache_read_tokens,
+                input_includes_cached_tokens=False,
             )
             if usage["total_tokens"] <= 0:
                 continue
@@ -830,7 +1557,7 @@ def collect_cc_switch_proxy(
                     # ISO timestamp (from created_at) lets cross-source dedup match
                     # proxy rows against native records by time proximity.
                     "timestamp": iso_from_epoch(row["created_at"]),
-                    "tool": _cc_switch_tool_name(row["app_type"]),
+                    "tool": _cc_switch_tool_name(app_type),
                     "model": model_key(row["display_model"]),
                     "usage": usage,
                     "source": "cc-switch-proxy",
@@ -931,15 +1658,67 @@ def _timestamps_close(lhs: str | None, rhs: str | None, seconds: float) -> bool:
     return abs((left - right).total_seconds()) <= seconds
 
 
+def _usage_vectors_close_records(proxy: dict[str, Any], native: dict[str, Any]) -> bool:
+    """Compare a proxy row's counts against a native record's counts.
+
+    Native Codex reports cached input as a subset of input, while CC Switch has
+    emitted input both inclusive and exclusive of it, so for Codex both readings
+    are accepted rather than rewriting either source's stored numbers.
+    """
+    if _tool_family(proxy.get("tool")) != "codex" or _tool_family(native.get("tool")) != "codex":
+        return _usage_vectors_close(proxy["usage"], native["usage"])
+
+    p = proxy["usage"]
+    n = native["usage"]
+    for key in ("output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+        if not _token_values_close(p.get(key, 0), n.get(key, 0)):
+            return False
+
+    native_uncached_input = max(0, n.get("input_tokens", 0) - n.get("cache_read_input_tokens", 0))
+    if not (
+        _token_values_close(p.get("input_tokens", 0), n.get("input_tokens", 0))
+        or _token_values_close(p.get("input_tokens", 0), native_uncached_input)
+    ):
+        return False
+
+    proxy_processed_candidates = (
+        p.get("input_tokens", 0) + p.get("output_tokens", 0),
+        p.get("input_tokens", 0)
+        + p.get("cache_read_input_tokens", 0)
+        + p.get("cache_creation_input_tokens", 0)
+        + p.get("output_tokens", 0),
+    )
+    return any(
+        _token_values_close(candidate, n.get("total_tokens", 0))
+        for candidate in proxy_processed_candidates
+    )
+
+
+def _is_same_dedupe_domain(proxy: dict[str, Any], native: dict[str, Any]) -> bool:
+    if proxy.get("date") != native.get("date"):
+        return False
+    proxy_family = _tool_family(proxy.get("tool"))
+    native_family = _tool_family(native.get("tool"))
+    if not proxy_family or proxy_family != native_family:
+        return False
+    return native.get("source") != "cc-switch-proxy"
+
+
 def _has_exact_identity_match(proxy: dict[str, Any], native: dict[str, Any]) -> bool:
-    proxy_ids = {
-        v for v in (proxy.get("request_id"), proxy.get("response_id")) if v
-    }
-    native_ids = {
-        v for v in (native.get("request_id"), native.get("response_id")) if v
-    }
-    if proxy_ids & native_ids:
-        return True
+    """The two rows carry a shared request/response id."""
+    proxy_ids = {v for v in (proxy.get("request_id"), proxy.get("response_id")) if v}
+    native_ids = {v for v in (native.get("request_id"), native.get("response_id")) if v}
+    return bool(proxy_ids & native_ids)
+
+
+def _has_session_identity_match(proxy: dict[str, Any], native: dict[str, Any]) -> bool:
+    """Same session, near-simultaneous, same model, same token vector.
+
+    Similar timing/model/token vectors ALONE are not proof of identity --
+    concurrent requests can legitimately look the same -- so a shared session is
+    the minimum correlation when request ids are unavailable (macOS 0.1.45
+    dropped the session-less variant this port used before).
+    """
     proxy_session = _nonempty(proxy.get("session_id"))
     native_session = _nonempty(native.get("session_id"))
     return bool(
@@ -948,29 +1727,7 @@ def _has_exact_identity_match(proxy: dict[str, Any], native: dict[str, Any]) -> 
         and proxy_session == native_session
         and _timestamps_close(proxy.get("timestamp"), native.get("timestamp"), 10)
         and _models_compatible(proxy.get("model"), native.get("model"))
-        and _usage_vectors_close(proxy["usage"], native["usage"])
-    )
-
-
-def _has_strong_usage_match(proxy: dict[str, Any], native: dict[str, Any]) -> bool:
-    return (
-        _timestamps_close(proxy.get("timestamp"), native.get("timestamp"), 30)
-        and _models_compatible(proxy.get("model"), native.get("model"))
-        and _usage_vectors_close(proxy["usage"], native["usage"])
-    )
-
-
-def _is_duplicate(proxy: dict[str, Any], native: dict[str, Any]) -> bool:
-    if proxy.get("date") != native.get("date"):
-        return False
-    proxy_family = _tool_family(proxy.get("tool"))
-    native_family = _tool_family(native.get("tool"))
-    if not proxy_family or proxy_family != native_family:
-        return False
-    if native.get("source") == "cc-switch-proxy":
-        return False
-    return _has_exact_identity_match(proxy, native) or _has_strong_usage_match(
-        proxy, native
+        and _usage_vectors_close_records(proxy, native)
     )
 
 
@@ -980,6 +1737,53 @@ def _is_deduplicable_proxy(record: dict[str, Any]) -> bool:
     return _tool_family(record.get("tool")) in ("claude", "codex")
 
 
+def _unique_dedupe_pairs(
+    proxy_indices: list[int],
+    native_indices: list[int],
+    matches,
+) -> list[tuple[int, int]]:
+    """Pair proxy rows to native records only where the match is unambiguous.
+
+    A proxy row that matches two native records (or a native record claimed by
+    two proxy rows) tells us nothing about which is the duplicate, so neither is
+    dropped -- over-counting is recoverable, silently deleting real usage is not.
+    """
+    candidates_by_proxy: dict[int, list[int]] = {}
+    proxy_count_by_native: dict[int, int] = defaultdict(int)
+    for proxy_index in proxy_indices:
+        candidates = [n for n in native_indices if matches(proxy_index, n)]
+        candidates_by_proxy[proxy_index] = candidates
+        for native_index in candidates:
+            proxy_count_by_native[native_index] += 1
+
+    pairs: list[tuple[int, int]] = []
+    for proxy_index in proxy_indices:
+        candidates = candidates_by_proxy.get(proxy_index) or []
+        if len(candidates) != 1:
+            continue
+        native_index = candidates[0]
+        if proxy_count_by_native[native_index] != 1:
+            continue
+        pairs.append((proxy_index, native_index))
+    return pairs
+
+
+def _apply_dedupe_pairs(
+    pairs: list[tuple[int, int]],
+    proxy_records: list[dict[str, Any]],
+    enriched: list[dict[str, Any]],
+    matched_proxy: set[int],
+    matched_native: set[int],
+) -> None:
+    for proxy_index, native_index in pairs:
+        current = enriched[native_index]
+        proxy_cost = proxy_records[proxy_index].get("cost")
+        if current.get("cost") is None and proxy_cost and proxy_cost > 0:
+            enriched[native_index] = {**current, "cost": float(proxy_cost)}
+        matched_proxy.add(proxy_index)
+        matched_native.add(native_index)
+
+
 def deduplicate_cross_source(
     native_records: list[dict[str, Any]], proxy_records: list[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -987,34 +1791,41 @@ def deduplicate_cross_source(
 
     Returns {records, raw_proxy, kept_proxy, deduped_proxy}. The native copy is
     kept (enriched with the proxy's real billed cost when the native record has
-    none); non-duplicate and non-deduplicable proxy rows are kept as-is.
+    none); non-duplicate and non-deduplicable proxy rows are kept as-is. Matching
+    runs in two passes -- shared request ids first, then same-session identity --
+    and each pass only pairs rows one-to-one (macOS 0.1.45).
     """
     enriched = list(native_records)
-    kept_proxy: list[dict[str, Any]] = []
-    deduped = 0
+    matched_proxy: set[int] = set()
+    matched_native: set[int] = set()
+    deduplicable = [i for i, r in enumerate(proxy_records) if _is_deduplicable_proxy(r)]
+    native_indices = list(range(len(native_records)))
 
-    for proxy in proxy_records:
-        if not _is_deduplicable_proxy(proxy):
-            kept_proxy.append(proxy)
-            continue
-        match_idx = next(
-            (i for i, native in enumerate(native_records) if _is_duplicate(proxy, native)),
-            None,
-        )
-        if match_idx is None:
-            kept_proxy.append(proxy)
-            continue
-        current = enriched[match_idx]
-        proxy_cost = proxy.get("cost")
-        if current.get("cost") is None and proxy_cost and proxy_cost > 0:
-            enriched[match_idx] = {**current, "cost": float(proxy_cost)}
-        deduped += 1
+    def same_domain(proxy_index: int, native_index: int) -> bool:
+        return _is_same_dedupe_domain(proxy_records[proxy_index], native_records[native_index])
 
+    exact_pairs = _unique_dedupe_pairs(
+        deduplicable,
+        native_indices,
+        lambda p, n: same_domain(p, n)
+        and _has_exact_identity_match(proxy_records[p], native_records[n]),
+    )
+    _apply_dedupe_pairs(exact_pairs, proxy_records, enriched, matched_proxy, matched_native)
+
+    session_pairs = _unique_dedupe_pairs(
+        [i for i in deduplicable if i not in matched_proxy],
+        [i for i in native_indices if i not in matched_native],
+        lambda p, n: same_domain(p, n)
+        and _has_session_identity_match(proxy_records[p], native_records[n]),
+    )
+    _apply_dedupe_pairs(session_pairs, proxy_records, enriched, matched_proxy, matched_native)
+
+    kept_proxy = [r for i, r in enumerate(proxy_records) if i not in matched_proxy]
     return {
         "records": enriched + kept_proxy,
         "raw_proxy": len(proxy_records),
         "kept_proxy": len(kept_proxy),
-        "deduped_proxy": deduped,
+        "deduped_proxy": len(matched_proxy),
     }
 
 
@@ -1137,7 +1948,92 @@ def aggregate(records: list[dict[str, Any]], pricing: dict[str, Any]) -> dict[st
     }
 
 
-def _merge_daily_history(fresh: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
+def codex_accounting_revision(snapshot: dict[str, Any]) -> int | None:
+    """Revision a persisted snapshot's Codex numbers were computed with.
+
+    ``None`` means there is nothing to recalibrate (no Codex records at all).
+    Snapshots written before the field existed report the legacy revision.
+    """
+    codex = (snapshot.get("sources") or {}).get("Codex") or {}
+    try:
+        records = int(codex.get("records") or 0)
+    except (TypeError, ValueError):
+        records = 0
+    if records <= 0:
+        return None
+    revision = codex.get("accounting_revision")
+    if isinstance(revision, int):
+        return revision
+    return LEGACY_CODEX_ACCOUNTING_REVISION
+
+
+def _codex_collection_is_healthy(meta: dict[str, Any]) -> bool:
+    """Only a complete, current-revision Codex read may replace stored history."""
+    try:
+        records = int(meta.get("records") or 0)
+    except (TypeError, ValueError):
+        records = 0
+    return (
+        meta.get("status") == "ok"
+        and records > 0
+        and meta.get("accounting_revision") == CODEX_ACCOUNTING_REVISION
+    )
+
+
+# Tools whose stored numbers a Codex accounting-revision bump invalidates. Only
+# these may come back LOWER on a recalibration run; every other tool keeps the
+# high-water mark, because a lower reading there means its logs rotated away, not
+# that we corrected anything.
+_RECALIBRATED_TOOLS = ("Codex", "Codex via CC Switch")
+
+
+def _row_cost_share(row: dict[str, Any], tool: str) -> float:
+    """That tool's share of a day's cost, prorated by tokens."""
+    total = int(row.get("total_tokens", 0) or 0)
+    if total <= 0:
+        return 0.0
+    tokens = int((row.get("tools") or {}).get(tool, 0) or 0)
+    return float(row.get("cost", 0.0) or 0.0) * tokens / total
+
+
+def _merge_recalibrated_row(old_row: dict[str, Any], new_row: dict[str, Any]) -> dict[str, Any]:
+    """Per-tool merge for a recalibration run.
+
+    The recalibrated tool takes its freshly computed value in either direction;
+    every other tool still keeps whichever reading was larger. A recalibration
+    may correct a measurement, never erase one -- so a recalibrated tool that has
+    vanished from the fresh read (its logs aged out) also keeps the stored value.
+    """
+    old_tools = old_row.get("tools") or {}
+    new_tools = new_row.get("tools") or {}
+    if not old_tools and not new_tools:
+        return new_row
+
+    merged_tools: dict[str, int] = {}
+    cost = 0.0
+    for tool in set(old_tools) | set(new_tools):
+        old_value = int(old_tools.get(tool, 0) or 0)
+        new_value = int(new_tools.get(tool, 0) or 0)
+        if tool in _RECALIBRATED_TOOLS and new_value > 0:
+            merged_tools[tool] = new_value
+            cost += _row_cost_share(new_row, tool)
+        elif new_value >= old_value:
+            merged_tools[tool] = new_value
+            cost += _row_cost_share(new_row, tool)
+        else:
+            merged_tools[tool] = old_value
+            cost += _row_cost_share(old_row, tool)
+
+    merged = dict(new_row)
+    merged["tools"] = merged_tools
+    merged["total_tokens"] = sum(merged_tools.values())
+    merged["cost"] = round(cost, 4)
+    return merged
+
+
+def _merge_daily_history(
+    fresh: dict[str, Any], previous: dict[str, Any], recalibrating: bool = False
+) -> dict[str, Any]:
     """High-water-mark merge of per-day aggregates so monotonic stats never shrink.
 
     Each refresh recomputes the whole snapshot from whatever upstream logs are
@@ -1151,6 +2047,14 @@ def _merge_daily_history(fresh: dict[str, Any], previous: dict[str, Any]) -> dic
     (cumulative tokens, cost, active_days) from the merged days. Without this, the
     cumulative / active-day / goal-met counters drift DOWN over time as old logs
     disappear. Mutates and returns ``fresh``.
+
+    ``recalibrating`` is the one case where a day may legitimately come back
+    lower: the accounting revision changed, so the freshly computed value is the
+    correction, not erosion. Even then the relaxation is limited to the tool
+    whose accounting changed (see _merge_recalibrated_row) -- the two causes of a
+    decrease look identical in the totals, and only one of them is a correction.
+    Days the recomputation no longer covers are kept either way, so a
+    recalibration never truncates history it did not re-measure.
     """
     prev_daily = {r.get("date"): r for r in (previous.get("daily") or []) if r.get("date")}
     fresh_daily = {r.get("date"): r for r in (fresh.get("daily") or []) if r.get("date")}
@@ -1162,6 +2066,8 @@ def _merge_daily_history(fresh: dict[str, Any], previous: dict[str, Any]) -> dic
             merged[date] = old_row
         elif old_row is None:
             merged[date] = new_row
+        elif recalibrating:
+            merged[date] = _merge_recalibrated_row(old_row, new_row)
         else:
             new_tok = int(new_row.get("total_tokens", 0))
             old_tok = int(old_row.get("total_tokens", 0))
@@ -1395,7 +2301,7 @@ def collect_all(settings: dict[str, Any] | None = None) -> dict[str, Any]:
     else:
         cutoff = source_file_cutoff(history_days)
     pricing = load_pricing()
-    cache = load_cache()
+    cache, stale_cache_revision = load_cache_state()
     live_paths: set[str] = set()
     codex_records, codex_meta = collect_codex(cache, live_paths, modified_since=cutoff)
     claude_records, claude_meta = collect_claude_code(
@@ -1419,8 +2325,25 @@ def collect_all(settings: dict[str, Any] | None = None) -> dict[str, Any]:
     # rotate or expire (e.g. the CC Switch proxy DB dropping to zero rows). Merge
     # against the last persisted snapshot, high-water-mark per day, so those stats
     # stay monotonic. Best-effort: never let a read/merge error break collection.
+    #
+    # The exception is a Codex accounting revision bump: the stored numbers were
+    # produced by a method we have since corrected, so on that one run the fresh
+    # values must be allowed to replace them (in both directions). Guarded on the
+    # new read being healthy -- a degraded scan must not be mistaken for a
+    # correction (mirrors macOS validateRecalibrationCandidate).
     try:
-        _merge_daily_history(result, load_snapshot_safe())
+        previous = load_snapshot_safe()
+        previous_revision = codex_accounting_revision(previous)
+        if previous_revision is None and stale_cache_revision is not None:
+            previous_revision = stale_cache_revision
+        recalibrating = (
+            previous_revision is not None
+            and previous_revision < CODEX_ACCOUNTING_REVISION
+            and _codex_collection_is_healthy(codex_meta)
+        )
+        if recalibrating:
+            codex_meta["recalibrated_from_revision"] = previous_revision
+        _merge_daily_history(result, previous, recalibrating=recalibrating)
     except Exception:
         pass
     result["sources"] = {

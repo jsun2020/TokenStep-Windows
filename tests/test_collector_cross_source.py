@@ -28,6 +28,7 @@ from tokenstep import collector  # noqa: E402
 
 _PROXY_COLUMNS = [
     "request_id",
+    "session_id",
     "provider_id",
     "app_type",
     "model",
@@ -66,6 +67,7 @@ def _make_proxy_db(path: Path, rows: list[dict]) -> None:
 def _proxy_row(**kw) -> dict:
     base = {
         "request_id": None,
+        "session_id": None,
         "provider_id": "p",
         "app_type": "claude",
         "model": "claude-opus-4-20250514",
@@ -227,7 +229,7 @@ def test_claude_proxy_dedup_and_gemini_residual(tmp: Path) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Cross-source dedup: Codex (strong usage match -> all_deduped)
+# Cross-source dedup: Codex (same-session identity match -> all_deduped)
 # --------------------------------------------------------------------------- #
 
 
@@ -256,9 +258,13 @@ def test_codex_proxy_dedup_all_deduped(tmp: Path) -> None:
     )
     assert len(native) == 1, native
 
+    # Native Codex reports input inclusive of cached reads: 30 in + 5 out = 35.
+    assert native[0]["usage"]["total_tokens"] == 35, native[0]["usage"]
+
     db = tmp / "cc.db"
     _make_proxy_db(db, [
-        _proxy_row(request_id="proxy-codex-strong-match", app_type="codex",
+        _proxy_row(request_id="proxy-codex-session-match", session_id="codex-session-1",
+                   app_type="codex",
                    model="gpt-5.4", request_model="gpt-5.4", pricing_model="",
                    input_tokens=30, output_tokens=5, cache_read_tokens=10,
                    total_cost_usd="0.45", created_at=_epoch(ts)),
@@ -274,11 +280,82 @@ def test_codex_proxy_dedup_all_deduped(tmp: Path) -> None:
     assert annotated["status"] == "all_deduped", annotated
 
     agg = collector.aggregate(dedup["records"], collector.DEFAULT_PRICING)
-    assert agg["totals"]["tokens"] == 45, agg["totals"]
+    assert agg["totals"]["tokens"] == 35, agg["totals"]
     assert agg["totals"]["cost"] == 0.45, agg["totals"]
     tools = agg["daily"][0]["tools"]
-    assert tools["Codex"] == 45, tools
+    assert tools["Codex"] == 35, tools
     assert tools.get("Codex via CC Switch", 0) == 0, tools
+
+
+def test_codex_lookalike_without_session_is_kept(tmp: Path) -> None:
+    """Matching tokens/timing alone is not proof of identity (macOS 0.1.45).
+
+    Before 0.1.45 a proxy row with no correlating id was dropped whenever its
+    model, timing and token vector looked like a native record -- which silently
+    deleted genuinely concurrent requests. A shared session is now the minimum.
+    """
+    collector.configure_timezone("Asia/Shanghai")
+    ts = "2026-06-21T09:00:00Z"
+    native = _collect_codex_native(
+        tmp,
+        _codex_native_lines(session_id="codex-session-1", model="gpt-5.4",
+                            timestamp=ts, inp=30, out=5, cache_read=10),
+    )
+
+    db = tmp / "cc.db"
+    _make_proxy_db(db, [
+        _proxy_row(request_id="proxy-codex-lookalike", app_type="codex",
+                   model="gpt-5.4", request_model="gpt-5.4", pricing_model="",
+                   input_tokens=30, output_tokens=5, cache_read_tokens=10,
+                   total_cost_usd="0.45", created_at=_epoch(ts)),
+    ])
+    proxy, _ = collector.collect_cc_switch_proxy(db)
+
+    dedup = collector.deduplicate_cross_source(native, proxy)
+    assert dedup["kept_proxy"] == 1, dedup
+    assert dedup["deduped_proxy"] == 0, dedup
+
+
+def test_ambiguous_matches_are_not_deduped() -> None:
+    """One proxy row matching two native records drops neither."""
+    def native(request_id: str) -> dict:
+        return {
+            "date": "2026-06-21",
+            "timestamp": "2026-06-21T09:00:00Z",
+            "tool": "Claude Code",
+            "model": "claude-sonnet-4",
+            "usage": {"input_tokens": 10, "output_tokens": 3, "total_tokens": 13},
+            "source": "claude-code",
+            "request_id": request_id,
+            "session_id": "session-1",
+        }
+
+    proxy = {
+        "date": "2026-06-21",
+        "timestamp": "2026-06-21T09:00:00Z",
+        "tool": "Claude Code via CC Switch",
+        "model": "claude-sonnet-4",
+        "usage": {"input_tokens": 10, "output_tokens": 3, "total_tokens": 13},
+        "source": "cc-switch-proxy",
+        "request_id": "shared-request",
+        "session_id": "session-1",
+        "cost": 0.1,
+    }
+
+    # Both native records claim the same request id, so the proxy row cannot tell
+    # which one it duplicates.
+    dedup = collector.deduplicate_cross_source(
+        [native("shared-request"), native("shared-request")], [proxy]
+    )
+    assert dedup["deduped_proxy"] == 0, dedup
+    assert dedup["kept_proxy"] == 1, dedup
+
+    # Unambiguous: only one native record carries the id.
+    dedup = collector.deduplicate_cross_source(
+        [native("shared-request"), native("other-request")], [proxy]
+    )
+    assert dedup["deduped_proxy"] == 1, dedup
+    assert dedup["kept_proxy"] == 0, dedup
 
 
 def test_non_overlapping_proxy_records_are_all_kept(tmp: Path) -> None:

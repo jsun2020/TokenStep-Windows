@@ -74,6 +74,56 @@ def _row(**kw) -> dict:
     return base
 
 
+def test_cc_switch_fresh_input_semantics() -> None:
+    """Cache-inclusive app types must not have their cached input counted twice."""
+    fresh = collector.cc_switch_fresh_input_tokens
+    # Claude rows already report input exclusive of cache, whatever the flag says.
+    assert fresh(100, 40, 10, "claude", 0) == 100
+    assert fresh(100, 40, 10, "claude", 1) == 100
+    # LEGACY (0): cache reads were folded into input, cache writes were not.
+    assert fresh(100, 40, 10, "codex", 0) == 60
+    # TOTAL (1): both cache buckets were folded in.
+    assert fresh(100, 40, 10, "codex", 1) == 50
+    # FRESH (2): input is already uncached.
+    assert fresh(100, 40, 10, "codex", 2) == 100
+    # Inconsistent rows stay conservative rather than going negative.
+    assert fresh(10, 40, 10, "codex", 0) == 10
+    assert fresh(10, 40, 10, "codex", 1) == 10
+    assert fresh(100, 40, 10, "codex", 99) == 100
+
+
+def test_cc_switch_input_token_semantics_column() -> None:
+    """When CC Switch records the semantics flag, the query must honour it."""
+    columns = _COLUMNS + ["input_token_semantics"]
+    with tempfile.TemporaryDirectory() as d:
+        db = Path(d) / "cc.db"
+        con = sqlite3.connect(db)
+        con.execute(f"create table proxy_request_logs ({', '.join(columns)})")
+        row = _row(
+            request_id="codex-total",
+            app_type="codex",
+            input_tokens=100,
+            output_tokens=20,
+            cache_read_tokens=40,
+            cache_creation_tokens=10,
+        )
+        row["input_token_semantics"] = 1  # TOTAL: input includes both cache buckets
+        con.execute(
+            f"insert into proxy_request_logs ({', '.join(columns)}) "
+            f"values ({', '.join('?' for _ in columns)})",
+            tuple(row.get(c) for c in columns),
+        )
+        con.commit()
+        con.close()
+
+        records, meta = collector.collect_cc_switch_proxy(db)
+    assert meta["status"] == "ok", meta
+    usage = records[0]["usage"]
+    # fresh input 50 + the two cache buckets back = 100 input, + 20 output.
+    assert usage["input_tokens"] == 100, usage
+    assert usage["total_tokens"] == 120, usage
+
+
 def test_tool_name_mapping() -> None:
     assert collector._cc_switch_tool_name("claude") == "Claude Code via CC Switch"
     assert collector._cc_switch_tool_name("codex") == "Codex via CC Switch"
@@ -130,7 +180,11 @@ def test_basic_collection_and_filters(tmp: Path) -> None:
     assert claude["cost"] == 0.25
     assert claude["source"] == "cc-switch-proxy"
     codex = by_tool["Codex via CC Switch"]
-    assert codex["usage"]["total_tokens"] == 15
+    # Codex proxy rows report input_tokens INCLUSIVE of cached reads (legacy
+    # semantics), so the 5 cached tokens are already inside the 10 input tokens:
+    # total is 10, not 15 (macOS 0.1.45 ccSwitchFreshInputTokens).
+    assert codex["usage"]["total_tokens"] == 10, codex["usage"]
+    assert codex["usage"]["input_tokens"] == 10
     assert codex["usage"]["cache_read_input_tokens"] == 5
 
 
@@ -255,14 +309,16 @@ def test_retain_all_history_disables_cutoff() -> None:
         collector.collect_codex,
         collector.collect_claude_code,
         collector.collect_cc_switch_proxy,
-        collector.load_cache,
+        collector.load_cache_state,
         collector.save_cache,
+        collector.load_snapshot_safe,
     )
     collector.collect_codex = fake_codex
     collector.collect_claude_code = fake_claude
     collector.collect_cc_switch_proxy = fake_cc
-    collector.load_cache = lambda: {"version": collector.CACHE_VERSION, "files": {}}
+    collector.load_cache_state = lambda: ({"version": collector.CACHE_VERSION, "files": {}}, None)
     collector.save_cache = lambda cache: None
+    collector.load_snapshot_safe = lambda: {}
     try:
         collector.collect_all({"retain_all_history": True, "history_days": 180})
         assert captured["codex"] is None, captured
@@ -276,8 +332,9 @@ def test_retain_all_history_disables_cutoff() -> None:
             collector.collect_codex,
             collector.collect_claude_code,
             collector.collect_cc_switch_proxy,
-            collector.load_cache,
+            collector.load_cache_state,
             collector.save_cache,
+            collector.load_snapshot_safe,
         ) = saved
 
 

@@ -11,23 +11,36 @@ $version = (python -c "import tokenstep,sys; sys.stdout.write(tokenstep.__versio
 if (-not $version) { Write-Error "Could not read version"; exit 1 }
 Write-Host "Building TokenStep $version ..."
 
+# pip and PyInstaller both write progress/warnings to stderr, and with
+# $ErrorActionPreference = "Stop" PowerShell turns any native stderr line into a
+# terminating NativeCommandError -- aborting a perfectly healthy build. Run native
+# tools with the preference relaxed and judge them by their exit code instead.
+function Invoke-Native {
+    param([string]$What, [scriptblock]$Command)
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $Command
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $previousPreference
+    if ($code -ne 0) { Write-Error "$What failed (exit $code)"; exit 1 }
+}
+
 Write-Host "Installing build dependencies..."
-python -m pip install --quiet --upgrade pyinstaller pystray Pillow tzdata
-if (-not $?) { Write-Error "pip install failed"; exit 1 }
+Invoke-Native "pip install" { python -m pip install --quiet --upgrade pyinstaller pystray Pillow tzdata }
 
 Write-Host "Generating application icon (app.ico) from the v0.1.5 design..."
-python -c "from tokenstep import appicon; appicon.save_ico('app.ico')"
-if (-not $?) { Write-Error "icon generation failed"; exit 1 }
+Invoke-Native "icon generation" { python -c "from tokenstep import appicon; appicon.save_ico('app.ico')" }
 
 Write-Host "Running PyInstaller..."
-python -m PyInstaller --noconfirm --clean --onefile --windowed `
-  --name TokenStep `
-  --icon app.ico `
-  --collect-submodules tokenstep `
-  --collect-submodules pystray `
-  --hidden-import pystray._win32 `
-  tokenstep_app.py
-if (-not $?) { Write-Error "PyInstaller failed"; exit 1 }
+Invoke-Native "PyInstaller" {
+    python -m PyInstaller --noconfirm --clean --onefile --windowed `
+      --name TokenStep `
+      --icon app.ico `
+      --collect-submodules tokenstep `
+      --collect-submodules pystray `
+      --hidden-import pystray._win32 `
+      tokenstep_app.py
+}
 
 $exe = Join-Path $root "dist\TokenStep.exe"
 if (-not (Test-Path $exe)) { Write-Error "Build finished but $exe is missing"; exit 1 }
