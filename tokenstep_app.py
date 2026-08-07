@@ -17,8 +17,10 @@ def _collect_once() -> int:
 
     settings = settings_mod.load()
     collector.ensure_pricing_file()
-    data = collector.collect_all(settings)
-    collector.write_outputs(data, settings)
+    # Respect the collection checkpoint by default (matching the macOS helper);
+    # --force re-reads every log even when nothing on disk has moved.
+    data, outcome = collector.run_collection(settings, force="--force" in sys.argv)
+    print(f"collection: {outcome}")
     print(f"generated_at: {data['generated_at']}")
     print(f"total_tokens: {collector.human_tokens(data['totals']['tokens'])}")
     print(f"estimated_cost: ${data['totals']['cost']:.2f}")
@@ -38,8 +40,7 @@ def _screenshot_once() -> int:
 
     settings = settings_mod.load()
     collector.ensure_pricing_file()
-    data = collector.collect_all(settings)
-    collector.write_outputs(data, settings)
+    data, _ = collector.run_collection(settings)
     view = collector.build_dashboard_view(data, settings)
     img = sharecard.render_share_card(data, view)
 
@@ -66,8 +67,7 @@ def _rhythm_screenshot_once() -> int:
 
     settings = settings_mod.load()
     collector.ensure_pricing_file()
-    data = collector.collect_all(settings)
-    collector.write_outputs(data, settings)
+    data, _ = collector.run_collection(settings)
     rhythm = collector.yesterday_rhythm(data)
     img = sharecard.render_rhythm_card(rhythm)
 

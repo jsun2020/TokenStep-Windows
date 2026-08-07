@@ -11,7 +11,7 @@ from typing import Any, Callable
 import tkinter as tk
 from tkinter import ttk
 
-from . import autostart, settings as settings_mod
+from . import autostart, energy, settings as settings_mod
 
 # (label, tokens)
 GOAL_PRESETS = [
@@ -84,32 +84,42 @@ def open_settings_dialog(
     )
     interval_box.grid(row=2, column=1, sticky="e", pady=6)
 
+    # The interval is a freshness target for what you look at, not a promise to
+    # re-read every log that often -- say so, rather than letting the tray look
+    # like it is ignoring the setting (macOS 0.1.48).
+    ttk.Label(
+        frame,
+        text=f"打开仪表盘时按此新鲜度刷新；{energy.describe()}，未变化的数据会跳过。",
+        foreground="#6b7280",
+        wraplength=300,
+    ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(0, 4))
+
     # Autostart ---------------------------------------------------------------
     autostart_var = tk.BooleanVar(value=autostart.is_enabled())
     ttk.Checkbutton(frame, text="开机自动启动", variable=autostart_var).grid(
-        row=3, column=0, columnspan=2, sticky="w", pady=(10, 2)
+        row=4, column=0, columnspan=2, sticky="w", pady=(10, 2)
     )
 
     # Auto update check -------------------------------------------------------
     autoupdate_var = tk.BooleanVar(value=bool(current.get("auto_update_enabled", True)))
     ttk.Checkbutton(frame, text="启动时检查更新", variable=autoupdate_var).grid(
-        row=4, column=0, columnspan=2, sticky="w", pady=(2, 2)
+        row=5, column=0, columnspan=2, sticky="w", pady=(2, 2)
     )
 
     ask_var = tk.BooleanVar(value=bool(current.get("ask_before_downloading_updates", True)))
     ttk.Checkbutton(frame, text="下载前先询问", variable=ask_var).grid(
-        row=5, column=0, columnspan=2, sticky="w", padx=(18, 0), pady=(0, 2)
+        row=6, column=0, columnspan=2, sticky="w", padx=(18, 0), pady=(0, 2)
     )
 
     verify_var = tk.BooleanVar(value=bool(current.get("require_verified_updates", True)))
     ttk.Checkbutton(frame, text="仅安装校验通过的版本（有 SHA-256 时）", variable=verify_var).grid(
-        row=6, column=0, columnspan=2, sticky="w", padx=(18, 0), pady=(0, 4)
+        row=7, column=0, columnspan=2, sticky="w", padx=(18, 0), pady=(0, 4)
     )
 
     # History retention -------------------------------------------------------
     retain_var = tk.BooleanVar(value=bool(current.get("retain_all_history", False)))
     ttk.Checkbutton(frame, text="保留全部历史记录（统计更慢）", variable=retain_var).grid(
-        row=7, column=0, columnspan=2, sticky="w", pady=(2, 4)
+        row=8, column=0, columnspan=2, sticky="w", pady=(2, 4)
     )
 
     ttk.Label(
@@ -117,11 +127,11 @@ def open_settings_dialog(
         text="数据仅保存在本机，不上传任何代码或对话内容。",
         foreground="#6b7280",
         wraplength=300,
-    ).grid(row=8, column=0, columnspan=2, sticky="w", pady=(8, 12))
+    ).grid(row=9, column=0, columnspan=2, sticky="w", pady=(8, 12))
 
     status_var = tk.StringVar(value="")
     ttk.Label(frame, textvariable=status_var, foreground="#216E39").grid(
-        row=9, column=0, columnspan=2, sticky="w"
+        row=10, column=0, columnspan=2, sticky="w"
     )
 
     def do_save() -> None:

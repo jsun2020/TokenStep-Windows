@@ -29,6 +29,9 @@ SETTINGS_JSON = CONFIG_DIR / "settings.json"
 PRICING_JSON = CONFIG_DIR / "pricing.json"
 CACHE_DIR = ROOT / "cache"
 COLLECTOR_CACHE_JSON = CACHE_DIR / "collector-cache.json"
+# Records what the source logs looked like the last time a collection actually
+# ran, so an unchanged refresh can be skipped instead of re-read (macOS 0.1.48).
+COLLECTION_CHECKPOINT_JSON = CACHE_DIR / "collection-checkpoint.json"
 LOGS_DIR = ROOT / "logs"
 ERROR_LOG = LOGS_DIR / "tokenstep.log"
 # Staging area for downloaded update packages and the install helper.

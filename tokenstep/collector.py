@@ -567,7 +567,18 @@ def _content_fingerprint(path: str, size: int) -> str | None:
     return f"{digest:016x}"
 
 
-def _cache_entry_fresh(entry: dict[str, Any] | None, path: str, tool: str) -> bool:
+def _cache_entry_fresh(
+    entry: dict[str, Any] | None, path: str, tool: str, *, full_validation: bool = True
+) -> bool:
+    """Is this cache entry still a faithful reading of the file on disk?
+
+    Size + mtime is the cheap check; the content fingerprint is the thorough one
+    that also catches an in-place rewrite preserving both. Reading 8KB from every
+    log file is by far the most expensive part of a refresh, so `full_validation`
+    is off for the routine background collections that a fresh checkpoint has
+    already vouched for, and on whenever that vouching has expired (see
+    `should_skip_collection`), for a manual refresh, or for the CLI.
+    """
     meta = _file_meta(path)
     if not meta or not entry or entry.get("tool") != tool:
         return False
@@ -575,12 +586,16 @@ def _cache_entry_fresh(entry: dict[str, Any] | None, path: str, tool: str) -> bo
         return False
     if abs(float(entry.get("mtime", -1.0)) - meta[1]) >= 0.001:
         return False
+    if not full_validation:
+        return True
     return entry.get("fingerprint") == _content_fingerprint(path, meta[0])
 
 
-def cached_records(cache: dict[str, Any], path: str, tool: str) -> list[dict[str, Any]] | None:
+def cached_records(
+    cache: dict[str, Any], path: str, tool: str, *, full_validation: bool = True
+) -> list[dict[str, Any]] | None:
     entry = cache["files"].get(path)
-    if not _cache_entry_fresh(entry, path, tool):
+    if not _cache_entry_fresh(entry, path, tool, full_validation=full_validation):
         return None
     return entry.get("records") or []
 
@@ -598,9 +613,11 @@ def store_records(cache: dict[str, Any], path: str, tool: str, records: list[dic
     }
 
 
-def cached_codex_scan(cache: dict[str, Any], path: str) -> dict[str, Any] | None:
+def cached_codex_scan(
+    cache: dict[str, Any], path: str, *, full_validation: bool = True
+) -> dict[str, Any] | None:
     entry = cache["files"].get(path)
-    if not _cache_entry_fresh(entry, path, "Codex"):
+    if not _cache_entry_fresh(entry, path, "Codex", full_validation=full_validation):
         return None
     scan = entry.get("codex_scan")
     return scan if isinstance(scan, dict) else None
@@ -634,6 +651,21 @@ def store_codex_scan(
 # ---------------------------------------------------------------------------
 # Data sources
 # ---------------------------------------------------------------------------
+
+
+def codex_session_paths() -> list[str]:
+    """Every live Codex session log.
+
+    archived_sessions is deliberately excluded: it can hold restored historical
+    logs with rewritten timestamps that would inflate totals (macOS 0.1.42).
+    """
+    pattern = str(Path.home() / ".codex" / "sessions" / "**" / "*.jsonl")
+    return sorted(set(glob.glob(pattern, recursive=True)))
+
+
+def claude_code_session_paths() -> list[str]:
+    pattern = str(Path.home() / ".claude" / "projects" / "**" / "*.jsonl")
+    return sorted(set(glob.glob(pattern, recursive=True)))
 
 
 _CODEX_LINE_MARKERS = ("session_meta", "turn_context", "token_count")
@@ -1080,24 +1112,18 @@ def codex_delta_records(
 
 
 def collect_codex(
-    cache: dict[str, Any], live_paths: set[str], modified_since: float | None = None
+    cache: dict[str, Any],
+    live_paths: set[str],
+    modified_since: float | None = None,
+    *,
+    full_validation: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    home = Path.home()
-    candidates: list[str] = []
-    # Only live sessions count as current usage. archived_sessions can hold
-    # restored historical logs with rewritten timestamps that would inflate
-    # totals, so it is excluded (matches macOS 0.1.42).
-    for pattern in [
-        str(home / ".codex" / "sessions" / "**" / "*.jsonl"),
-    ]:
-        candidates.extend(glob.glob(pattern, recursive=True))
-
-    paths_list = [p for p in sorted(set(candidates)) if not _too_old(p, modified_since)]
+    paths_list = [p for p in codex_session_paths() if not _too_old(p, modified_since)]
     scans: list[dict[str, Any]] = []
 
     for path in paths_list:
         live_paths.add(path)
-        cached = cached_codex_scan(cache, path)
+        cached = cached_codex_scan(cache, path, full_validation=full_validation)
         if cached is not None:
             scans.append(cached)
             continue
@@ -1268,17 +1294,22 @@ def _claude_candidate_preferred(candidate: dict[str, Any], other: dict[str, Any]
 
 
 def collect_claude_code(
-    cache: dict[str, Any], live_paths: set[str], modified_since: float | None = None
+    cache: dict[str, Any],
+    live_paths: set[str],
+    modified_since: float | None = None,
+    *,
+    full_validation: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    candidates = glob.glob(
-        str(Path.home() / ".claude" / "projects" / "**" / "*.jsonl"), recursive=True
-    )
-    paths_list = [p for p in sorted(candidates) if not _too_old(p, modified_since)]
+    paths_list = [
+        p for p in claude_code_session_paths() if not _too_old(p, modified_since)
+    ]
     records: list[dict[str, Any]] = []
 
     for path in paths_list:
         live_paths.add(path)
-        cached = cached_records(cache, path, "Claude Code")
+        cached = cached_records(
+            cache, path, "Claude Code", full_validation=full_validation
+        )
         if cached is not None:
             records.extend(cached)
             continue
@@ -2290,7 +2321,147 @@ def yesterday_rhythm(snapshot: dict[str, Any]) -> dict[str, Any]:
     return found if found else compute_daily_rhythm(key, [0] * 24)
 
 
-def collect_all(settings: dict[str, Any] | None = None) -> dict[str, Any]:
+# ---------------------------------------------------------------------------
+# Collection checkpoint (macOS 0.1.48 energy work)
+#
+# Re-reading every log costs seconds; asking the filesystem whether any log
+# changed costs milliseconds. A checkpoint records what the inputs looked like
+# when a collection last ran, so an unattended refresh that would produce a
+# byte-identical snapshot can be skipped outright.
+# ---------------------------------------------------------------------------
+
+COLLECTION_STATE_SCHEMA_VERSION = 1
+
+# How long a checkpoint may vouch for the inputs before a full, fingerprint-
+# validated collection is required regardless. Bounds the damage of any
+# stat-based blind spot to a day.
+COLLECTION_CHECKPOINT_TTL_SECONDS = 24 * 60 * 60
+
+COLLECTION_UPDATED = "updated"
+COLLECTION_UNCHANGED = "unchanged"
+COLLECTION_UPDATED_SOURCE_CHANGED = "updated_source_changed"
+
+
+def _now_timestamp() -> float:
+    return dt.datetime.now(_LOCAL_TZ).timestamp()
+
+
+def _source_file_states() -> list[list[Any]]:
+    candidates = codex_session_paths() + claude_code_session_paths()
+    db = _cc_switch_db_path()
+    if db:
+        candidates.append(str(db))
+    # Pricing feeds every cost in the snapshot and the file is user-editable, so
+    # a hand-edited rate has to invalidate the checkpoint exactly like a new log
+    # line does -- otherwise the edit sits there looking inert (LL-007).
+    candidates.append(str(paths.PRICING_JSON))
+
+    states: list[list[Any]] = []
+    for path in sorted(set(candidates)):
+        meta = _file_meta(path)
+        if meta:
+            states.append([path, meta[0], meta[1]])
+    return states
+
+
+def collection_state(settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    """A stat-only description of every input a collection depends on.
+
+    Comparing two of these answers "would collecting again change anything?" for
+    the price of one stat per log file. Mirrors macOS UsageCollectionState; the
+    settings fields are the ones that change which records survive collection.
+    """
+    conf = settings or {}
+    try:
+        history_days = int(conf.get("history_days", 180) or 180)
+    except (TypeError, ValueError):
+        history_days = 180
+    return {
+        "schema_version": COLLECTION_STATE_SCHEMA_VERSION,
+        "history_days": history_days,
+        "retain_all_history": bool(conf.get("retain_all_history")),
+        "timezone": _TZ_NAME,
+        # A day rollover closes yesterday's row and opens today's, so it must
+        # invalidate the checkpoint even when not a single log line moved.
+        "window_day": dt.datetime.now(_LOCAL_TZ).date().isoformat(),
+        "files": _source_file_states(),
+    }
+
+
+def load_collection_checkpoint() -> dict[str, Any] | None:
+    try:
+        with paths.COLLECTION_CHECKPOINT_JSON.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("state"), dict):
+        return None
+    try:
+        float(data["verified_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if data["state"].get("schema_version") != COLLECTION_STATE_SCHEMA_VERSION:
+        return None
+    return data
+
+
+def save_collection_checkpoint(state: dict[str, Any], now: float | None = None) -> None:
+    try:
+        paths.ensure_dirs()
+        payload = {
+            "verified_at": float(now if now is not None else _now_timestamp()),
+            "state": state,
+        }
+        tmp = paths.COLLECTION_CHECKPOINT_JSON.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding="utf-8"
+        )
+        tmp.replace(paths.COLLECTION_CHECKPOINT_JSON)
+    except Exception:
+        pass  # A missing checkpoint only ever costs one more full collection.
+
+
+def checkpoint_is_fresh(checkpoint: dict[str, Any] | None, now: float) -> bool:
+    if not checkpoint:
+        return False
+    try:
+        verified_at = float(checkpoint.get("verified_at", 0.0))
+    except (TypeError, ValueError):
+        return False
+    return (now - verified_at) < COLLECTION_CHECKPOINT_TTL_SECONDS
+
+
+def should_skip_collection(
+    *,
+    force: bool,
+    has_snapshot: bool,
+    checkpoint: dict[str, Any] | None,
+    state: dict[str, Any],
+    now: float,
+) -> bool:
+    """Skip only with a snapshot already on disk and a recent checkpoint agreeing
+    that the inputs are exactly where that snapshot left them."""
+    if force or not has_snapshot or not checkpoint:
+        return False
+    if not checkpoint_is_fresh(checkpoint, now):
+        return False
+    return checkpoint.get("state") == state
+
+
+def checkpoint_should_persist(
+    before: dict[str, Any], after: dict[str, Any]
+) -> bool:
+    """Only vouch for inputs that held still for the whole collection.
+
+    A log appended to mid-run was read in a state we can no longer describe, so
+    recording it would let the next refresh skip work it still owes.
+    """
+    return before == after
+
+
+def collect_all(
+    settings: dict[str, Any] | None = None, *, force_full_validation: bool = True
+) -> dict[str, Any]:
     if settings:
         configure_timezone(settings.get("timezone"))
     history_days = int((settings or {}).get("history_days", 180) or 180)
@@ -2303,9 +2474,11 @@ def collect_all(settings: dict[str, Any] | None = None) -> dict[str, Any]:
     pricing = load_pricing()
     cache, stale_cache_revision = load_cache_state()
     live_paths: set[str] = set()
-    codex_records, codex_meta = collect_codex(cache, live_paths, modified_since=cutoff)
+    codex_records, codex_meta = collect_codex(
+        cache, live_paths, modified_since=cutoff, full_validation=force_full_validation
+    )
     claude_records, claude_meta = collect_claude_code(
-        cache, live_paths, modified_since=cutoff
+        cache, live_paths, modified_since=cutoff, full_validation=force_full_validation
     )
     cc_switch_records, cc_switch_meta = collect_cc_switch_proxy()
     # Drop cache entries for files no longer scanned (deleted or aged past the
@@ -2411,6 +2584,57 @@ def write_outputs(data: dict[str, Any], settings: dict[str, Any] | None = None) 
     tmp_json.replace(paths.DATA_JSON)
     tmp_html.write_text(dashboard.render_dashboard(data, view), encoding="utf-8")
     tmp_html.replace(paths.DASHBOARD_HTML)
+
+
+def run_collection(
+    settings: dict[str, Any] | None = None, *, force: bool = False
+) -> tuple[dict[str, Any], str]:
+    """Collect and persist, skipping the work when no input has changed.
+
+    This is what the tray and the CLI call; ``collect_all`` stays the pure
+    "read everything right now" function. Returns the snapshot plus one of
+    COLLECTION_UNCHANGED / COLLECTION_UPDATED / COLLECTION_UPDATED_SOURCE_CHANGED
+    so callers can tell a skipped refresh from a real one.
+
+    Mirrors macOS DataService.runCollector.
+    """
+    if settings:
+        configure_timezone(settings.get("timezone"))
+    now = _now_timestamp()
+    state_before = collection_state(settings)
+    checkpoint = load_collection_checkpoint()
+    was_fresh = checkpoint_is_fresh(checkpoint, now)
+    if should_skip_collection(
+        force=force,
+        has_snapshot=paths.DATA_JSON.exists(),
+        checkpoint=checkpoint,
+        state=state_before,
+        now=now,
+    ):
+        return load_snapshot_safe(), COLLECTION_UNCHANGED
+
+    # Trust size+mtime only while a fresh checkpoint is vouching for the inputs;
+    # otherwise pay for the content fingerprints (the expensive, thorough check).
+    data = collect_all(settings, force_full_validation=force or not was_fresh)
+    write_outputs(data, settings)
+
+    state_after = collection_state(settings)
+    if checkpoint_should_persist(state_before, state_after):
+        save_collection_checkpoint(state_after, now=_now_timestamp())
+        return data, COLLECTION_UPDATED
+    return data, COLLECTION_UPDATED_SOURCE_CHANGED
+
+
+def snapshot_generated_at(snapshot: dict[str, Any]) -> dt.datetime | None:
+    """Parse a snapshot's generated_at, or None if it is missing/unreadable."""
+    raw = (snapshot or {}).get("generated_at")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=_LOCAL_TZ)
 
 
 def load_snapshot_safe() -> dict[str, Any]:

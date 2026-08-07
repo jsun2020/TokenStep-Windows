@@ -8,6 +8,7 @@ interval.
 """
 from __future__ import annotations
 
+import datetime as dt
 import threading
 import webbrowser
 
@@ -15,7 +16,7 @@ import pystray
 from pystray import Menu, MenuItem
 
 from . import __version__
-from . import autostart, collector, icon as icon_mod, paths, sharecard, updater
+from . import autostart, collector, energy, icon as icon_mod, paths, sharecard, updater
 from . import settings as settings_mod
 from .settings_ui import open_settings_dialog
 
@@ -28,6 +29,7 @@ class TokenStepTray:
         collector.configure_timezone(self.settings.get("timezone"))
         self.snapshot = collector.load_snapshot_safe()
         self.refreshing = False
+        self.last_outcome = collector.COLLECTION_UNCHANGED
         self.available_update: dict | None = None
         self.checking_update = False
         self.installing_update = False
@@ -128,13 +130,18 @@ class TokenStepTray:
     def _on_open_dashboard(self, icon=None, item=None) -> None:
         try:
             if not paths.DASHBOARD_HTML.exists():
-                self._refresh_once()
+                self._refresh_once(force=True)
+            else:
+                self._refresh_for_foreground()
             webbrowser.open(paths.DASHBOARD_HTML.as_uri())
         except Exception as exc:
             collector.log_error(exc)
 
     def _on_refresh_now(self, icon=None, item=None) -> None:
-        threading.Thread(target=self._refresh_once, daemon=True).start()
+        # An explicit refresh must never be answered by the checkpoint.
+        threading.Thread(
+            target=self._refresh_once, kwargs={"force": True}, daemon=True
+        ).start()
 
     def _on_open_settings(self, icon=None, item=None) -> None:
         def runner() -> None:
@@ -148,6 +155,11 @@ class TokenStepTray:
         collector.configure_timezone(self.settings.get("timezone"))
         self._apply_visuals()
         self._wakeup.set()  # re-evaluate refresh interval immediately
+        # A new goal or timezone changes the rendered dashboard even when no log
+        # moved, and the checkpoint would happily skip that -- so force one run.
+        threading.Thread(
+            target=self._refresh_once, kwargs={"force": True}, daemon=True
+        ).start()
 
     def _on_toggle_autostart(self, icon=None, item=None) -> None:
         try:
@@ -433,23 +445,37 @@ class TokenStepTray:
 
     # -- refresh -----------------------------------------------------------
 
-    def _refresh_once(self) -> None:
+    def _refresh_once(self, force: bool = False) -> None:
         with self._lock:
             if self.refreshing:
                 return
             self.refreshing = True
         self._apply_visuals()
         try:
-            data = collector.collect_all(self.settings)
-            collector.write_outputs(data, self.settings)
+            data, outcome = collector.run_collection(self.settings, force=force)
             with self._lock:
                 self.snapshot = data
+                self.last_outcome = outcome
         except Exception as exc:
             collector.log_error(exc)
         finally:
             with self._lock:
                 self.refreshing = False
             self._apply_visuals()
+
+    def _refresh_for_foreground(self) -> None:
+        """Bring the snapshot up to the user's freshness target before they read it.
+
+        The background loop runs on an energy floor measured in tens of minutes,
+        so the moment the user actually opens something is when the interval they
+        chose in Settings applies. Unchanged inputs make this nearly free.
+        """
+        interval = int(self.settings.get("refresh_interval_seconds", 60))
+        generated_at = collector.snapshot_generated_at(self.snapshot)
+        if energy.should_refresh_for_foreground(
+            generated_at, interval, dt.datetime.now(dt.timezone.utc).astimezone()
+        ):
+            self._refresh_once()
 
     def _apply_visuals(self) -> None:
         try:
@@ -465,13 +491,25 @@ class TokenStepTray:
         except Exception:
             pass
 
+    def _background_interval(self) -> int:
+        """How long the unattended loop should sleep, given the power state.
+
+        The user's interval is a freshness target for what they look at; letting
+        it also drive the background loop would wake the disk every minute for a
+        snapshot nobody is reading (macOS 0.1.48).
+        """
+        interval = int(self.settings.get("refresh_interval_seconds", 60))
+        floored = energy.background_interval(
+            interval, energy.power_source(), energy.low_power_mode_enabled()
+        )
+        return floored if floored else 60
+
     def _worker(self) -> None:
-        # Initial collection on startup.
-        self._refresh_once()
+        # Always collect for real on startup: nothing has vouched for the inputs
+        # since the process was last running.
+        self._refresh_once(force=True)
         while not self._stop.is_set():
-            interval = int(self.settings.get("refresh_interval_seconds", 60))
-            wait_for = interval if interval > 0 else 60
-            woke = self._wakeup.wait(timeout=wait_for)
+            woke = self._wakeup.wait(timeout=self._background_interval())
             self._wakeup.clear()
             if self._stop.is_set():
                 break

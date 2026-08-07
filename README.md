@@ -10,7 +10,7 @@ toward a token goal, and keeps a local history dashboard.
 
 This is the Windows port of the macOS TokenStep menu-bar app. It reuses the same
 cross-platform collector logic and matches the same data format, so the two stay
-in sync conceptually. **Kept in sync through macOS v0.1.45.**
+in sync conceptually. **Kept in sync through macOS v0.1.48.**
 
 > **Credit & thanks:** This is a community **Windows port** of
 > [TokenStep](https://github.com/Backtthefuture/TokenStep) (macOS) by **AI产品黄叔
@@ -27,6 +27,23 @@ SmartScreen may warn on first run: **More info → Run anyway**.)
 
 ## What's new (synced from macOS)
 
+- **0.1.48** — Synced with the macOS 0.1.46–0.1.48 line: **the tray got much cheaper
+  to leave running.** Until now every refresh re-read all of your Codex and Claude Code
+  logs from scratch — on this developer's machine, 455 files and ~5.5 seconds of work,
+  every 60 seconds, whether or not a single token had been logged. TokenStep now records
+  what your logs looked like when it last collected, and a refresh that would produce the
+  same numbers is skipped after a ~0.2s check instead (**~30x cheaper**, measured). When
+  something *has* changed, the expensive per-file content check is skipped in favour of
+  size + modification time as long as a recent checkpoint vouches for them, which cuts a
+  real collection from 6.4s to 2.7s — verified to produce a **byte-identical** snapshot.
+  A full, thorough re-read still happens at least once a day, at startup, and whenever
+  you refresh by hand. **The refresh interval now means "how fresh the numbers are when
+  you look":** opening the dashboard refreshes if the snapshot is older than your setting,
+  while the unattended background loop is floored at 15 minutes on AC power and 30 minutes
+  on battery or battery saver — so a tray nobody is watching stops waking the disk every
+  minute. Changing a setting or editing `config\pricing.json` still takes effect right
+  away. The rest of the macOS line (the Agent usage rank card and WorkBuddy source in the
+  popover) is native-UI and experimental-source work that doesn't apply to this tray port.
 - **0.1.45** — Synced with the macOS 0.1.43–0.1.45 line, **collector parity**.
   **Codex token counts are recalibrated.** Codex writes a *running total* for each
   session; TokenStep used to add up the per-turn `last_token_usage` numbers instead,
@@ -157,6 +174,10 @@ the same locations the agents already write to.
   day-by-day table. Opens in your browser.
 - **Settings dialog** — daily goal, refresh interval (manual / 1 / 5 / 15 min),
   and autostart-at-login.
+- **Energy-aware refresh** — the interval is a *freshness target*: opening the
+  dashboard refreshes when the snapshot is older than it, while the unattended
+  background loop is floored at 15 min on AC / 30 min on battery or battery saver.
+  Refreshes that would produce the same numbers are skipped outright.
 - **Share-card screenshot** — 复制今日截图 / 保存今日截图… render a branded "今日"
   stats card (PNG) to the clipboard or a file, for sharing to the community.
 - **Rhythm share card** — 复制昨日节奏图 / 保存昨日节奏图… render a dark neon "昨日 AI
@@ -195,6 +216,9 @@ One-shot data refresh without the UI (handy for testing):
 python tokenstep_app.py --collect
 ```
 
+It prints `collection: unchanged` and does no work when no log has moved since the
+last run. Add `--force` to re-read everything regardless.
+
 ## Build a portable EXE
 
 ```powershell
@@ -214,6 +238,7 @@ required on the target machine. Double-click it, or drop a shortcut in
 | `%APPDATA%\TokenStep\config\settings.json` | daily goal, interval, history, timezone, update prefs |
 | `%APPDATA%\TokenStep\config\pricing.json`  | editable cost estimates |
 | `%APPDATA%\TokenStep\cache\collector-cache.json` | per-file parse cache (safe to delete) |
+| `%APPDATA%\TokenStep\cache\collection-checkpoint.json` | what the logs looked like at the last collection, so unchanged refreshes can be skipped (safe to delete) |
 | `%APPDATA%\TokenStep\logs\tokenstep.log`   | error log |
 
 ## Settings

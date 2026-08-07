@@ -294,11 +294,11 @@ def test_retain_all_history_disables_cutoff() -> None:
     # and a real cutoff when off. Capture what each file collector receives.
     captured: dict[str, object] = {}
 
-    def fake_codex(cache, live_paths, modified_since=None):
+    def fake_codex(cache, live_paths, modified_since=None, **kwargs):
         captured["codex"] = modified_since
         return [], {"status": "ok", "files": 0, "records": 0}
 
-    def fake_claude(cache, live_paths, modified_since=None):
+    def fake_claude(cache, live_paths, modified_since=None, **kwargs):
         captured["claude"] = modified_since
         return [], {"status": "ok", "files": 0, "records": 0}
 

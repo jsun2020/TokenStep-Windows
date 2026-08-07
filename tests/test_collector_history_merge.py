@@ -215,10 +215,10 @@ def _collect_all_with(previous: dict, codex_meta: dict, codex_records: list[dict
         collector.save_cache,
         collector.load_snapshot_safe,
     )
-    collector.collect_codex = lambda cache, live, modified_since=None: (
+    collector.collect_codex = lambda cache, live, modified_since=None, **kwargs: (
         list(codex_records), dict(codex_meta)
     )
-    collector.collect_claude_code = lambda cache, live, modified_since=None: (
+    collector.collect_claude_code = lambda cache, live, modified_since=None, **kwargs: (
         [], {"status": "missing", "files": 0, "records": 0}
     )
     collector.collect_cc_switch_proxy = lambda database=None: (
