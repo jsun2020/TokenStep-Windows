@@ -25,7 +25,9 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build portable exe + zip
+      - name: Build portable app folder + zip
+        # build.ps1 asserts the packaged zip really contains
+        # TokenStep/TokenStep.exe and its _internal payload before we get here.
         shell: pwsh
         run: .\build.ps1
 

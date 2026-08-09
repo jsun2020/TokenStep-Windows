@@ -32,17 +32,49 @@ def _launch_command() -> str:
     return f'"{interpreter}" "{script}"'
 
 
-def is_enabled() -> bool:
+def stored_command() -> str | None:
+    """The launch command currently recorded in the Run key, if any."""
     if winreg is None:
-        return False
+        return None
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
             value, _ = winreg.QueryValueEx(key, VALUE_NAME)
-            return bool(value)
+            return str(value) if value else None
     except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+
+
+def is_enabled() -> bool:
+    return bool(stored_command())
+
+
+def refresh_if_stale() -> bool:
+    """Point an existing Run entry at this copy of the app; return True if fixed.
+
+    The launch path is not stable: v0.1.49 moved the exe from ``dist\\TokenStep.exe``
+    to ``dist\\TokenStep\\TokenStep.exe`` (onedir), and users move portable folders
+    around. A stale entry either stops launching TokenStep at login or keeps
+    launching an older copy that still writes the usage snapshot -- the Gate B
+    hazard where a fix ships but a stale build keeps running.
+
+    Only ever rewrites an entry that already exists; it never enables autostart on
+    behalf of a user who turned it off.
+    """
+    if winreg is None:
         return False
+    stored = stored_command()
+    if not stored:
+        return False
+    desired = _launch_command()
+    if stored == desired:
+        return False
+    try:
+        set_enabled(True)
     except OSError:
         return False
+    return True
 
 
 def set_enabled(enable: bool) -> None:

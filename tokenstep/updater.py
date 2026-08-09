@@ -2,9 +2,11 @@
 """Update checking and in-place auto-update against GitHub Releases.
 
 Mirrors the macOS UpdateService: semver compare against GitHub Releases, then
-download + verify + install + relaunch. On Windows the app ships as a single
-portable ``TokenStep.exe`` inside ``TokenStep-<ver>-win64.zip``, so the install
-step replaces that one file:
+download + verify + install + relaunch. Since v0.1.49 the Windows app ships as a
+PyInstaller *onedir* package -- ``TokenStep\\TokenStep.exe`` plus a ``_internal``
+runtime folder -- so the install step must replace the whole directory. Swapping
+only the exe would pair a new bootloader with a stale ``_internal``, which either
+fails to start or, worse, keeps running old code against the user's data.
 
 1. ``check_for_updates`` finds a newer release and its Windows zip asset.
 2. ``download_asset`` streams the zip into ``%APPDATA%\\TokenStep\\updates`` with
@@ -12,13 +14,16 @@ step replaces that one file:
 3. ``verify_asset`` checks a SHA-256 published in the release notes (Windows
    portable builds are unsigned, so codesign-style verification isn't possible;
    the checksum is the integrity gate when present).
-4. ``extract_new_exe`` unzips the new ``TokenStep.exe``.
+4. ``extract_new_app`` unzips the whole app folder (the directory inside the zip
+   that contains ``TokenStep.exe``) into a staging directory.
 5. ``install_and_relaunch`` writes a detached ``.cmd`` helper that waits for this
-   process to exit (so it can overwrite the locked exe and the single-instance
-   mutex is released), copies the new exe over the old one, and relaunches it.
+   process to exit (so the locked files are released and the single-instance
+   mutex is free), moves the old app folder aside, moves the new one into place,
+   relaunches, and deletes the backup. If the swap fails it rolls the old folder
+   back, so a failed update leaves a working app rather than a half-updated one.
 
-Running from source (not frozen) has no exe to replace, so callers fall back to
-opening the download page — the original check-only behaviour.
+Running from source (not frozen) has no app folder to replace, so callers fall
+back to opening the download page — the original check-only behaviour.
 
 Best-effort throughout: short timeouts, ``check_for_updates`` returns None on any
 failure (offline, proxy, rate limit) so it never disrupts the tray app; the
@@ -30,6 +35,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import urllib.request
@@ -42,6 +48,9 @@ from . import __version__, paths
 # A Windows release zip should never exceed this; guards against a runaway or
 # wrong (e.g. accidentally huge) asset filling the disk.
 MAX_ASSET_BYTES = 200 * 1024 * 1024  # 200 MB
+# The onedir package expands to roughly 75 MB; this caps a decompression bomb
+# without tripping on a legitimately larger future build.
+MAX_EXTRACTED_BYTES = 400 * 1024 * 1024  # 400 MB
 EXE_NAME = "TokenStep.exe"
 
 
@@ -158,6 +167,16 @@ def is_frozen() -> bool:
 def current_exe() -> Path:
     """Path to the running TokenStep.exe (only meaningful when frozen)."""
     return Path(sys.executable)
+
+
+def current_app_dir() -> Path:
+    """Directory holding the running app (the onedir root that gets replaced).
+
+    For the shipped layout this is the folder containing both ``TokenStep.exe``
+    and ``_internal``. It is what the installer swaps, so the exe and its runtime
+    always move together.
+    """
+    return current_exe().parent
 
 
 # -- checksum parsing ------------------------------------------------------
@@ -284,53 +303,104 @@ def verify_asset(zip_path: Path, info: dict[str, Any], require_verified: bool) -
         raise UpdateError("更新包校验未通过（SHA-256 不匹配），已停止安装。")
 
 
-def extract_new_exe(zip_path: Path) -> Path:
-    """Extract TokenStep.exe from the release zip; return the extracted path.
+def extract_new_app(zip_path: Path) -> Path:
+    """Extract the new app folder from the release zip; return its path.
 
-    The zip stages the exe (optionally inside a single top-level folder); pick the
-    first member whose basename is TokenStep.exe. Guards against zip-slip.
+    The release zip stages the app under one top-level folder
+    (``TokenStep/TokenStep.exe`` plus ``TokenStep/_internal/...``). Locate the
+    member whose basename is TokenStep.exe, treat its parent as the app root, and
+    extract that subtree so the returned directory has TokenStep.exe at its top.
+
+    Guards against zip-slip (absolute or ``..`` paths escaping the target) and
+    against a decompression bomb (total uncompressed size cap).
     """
-    target = paths.UPDATES_DIR / "TokenStep-new.exe"
-    _silent_unlink(target)
+    target = paths.UPDATES_DIR / "TokenStep-new"
+    _silent_rmtree(target)
     try:
         with zipfile.ZipFile(zip_path) as zf:
-            member = None
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                if os.path.basename(info.filename).lower() == EXE_NAME.lower():
-                    member = info
+            files = [info for info in zf.infolist() if not info.is_dir()]
+            root = None
+            for info in files:
+                name = _zip_name(info)
+                if name.rsplit("/", 1)[-1].lower() == EXE_NAME.lower():
+                    root = name.rsplit("/", 1)[0] if "/" in name else ""
                     break
-            if member is None:
+            if root is None:
                 raise UpdateError("更新包里没有找到 TokenStep.exe。")
-            with zf.open(member) as src, target.open("wb") as out:
-                while True:
-                    chunk = src.read(64 * 1024)
-                    if not chunk:
-                        break
-                    out.write(chunk)
+
+            prefix = f"{root}/" if root else ""
+            members = [i for i in files if _zip_name(i).startswith(prefix)]
+            total = sum(max(0, info.file_size) for info in members)
+            if total > MAX_EXTRACTED_BYTES:
+                raise UpdateError("更新包内容异常过大，已中止安装。")
+
+            target.mkdir(parents=True, exist_ok=True)
+            for info in members:
+                relative = _zip_name(info)[len(prefix):]
+                dest = _safe_extract_path(target, relative)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info) as src, dest.open("wb") as out:
+                    while True:
+                        chunk = src.read(64 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
     except UpdateError:
+        _silent_rmtree(target)
         raise
     except zipfile.BadZipFile as exc:
+        _silent_rmtree(target)
         raise UpdateError("更新包已损坏，请稍后重试。") from exc
     except Exception as exc:
+        _silent_rmtree(target)
         raise UpdateError("解压更新包失败，请稍后重试。") from exc
+
+    if not (target / EXE_NAME).exists():
+        _silent_rmtree(target)
+        raise UpdateError("更新包里没有找到 TokenStep.exe。")
     return target
 
 
-def install_and_relaunch(new_exe: Path, target_exe: Path | None = None) -> None:
-    """Launch a detached helper that replaces the running exe and relaunches it.
+def _zip_name(info: zipfile.ZipInfo) -> str:
+    """Zip entry path with separators normalized to ``/``.
 
-    The helper waits for this process (PID) to exit, then retries copying the new
-    exe over the old one until the file unlocks (covers the PyInstaller onefile
-    bootloader still holding the handle), then starts the app again. Because the
-    app uses a single-instance mutex, the helper must wait for full exit before
-    relaunch. The caller should quit the app immediately after this returns.
+    The spec says entries use forward slashes, but Windows packagers (PowerShell
+    ``Compress-Archive``, .NET ``ZipFile.CreateFromDirectory``) write backslashes,
+    and matching raw names then silently finds nothing (LL-032).
+
+    On Windows CPython already rewrites ``os.sep`` to ``/`` while reading, so this
+    is redundant on the shipping platform -- it is kept as cheap insurance for any
+    host where ``os.sep`` is ``/`` and stored backslashes survive verbatim.
+    """
+    return info.filename.replace("\\", "/")
+
+
+def _safe_extract_path(root: Path, relative: str) -> Path:
+    """Resolve ``relative`` under ``root``, refusing anything that escapes it."""
+    if not relative or relative.startswith("/") or ":" in relative.split("/")[0]:
+        raise UpdateError("更新包内容异常，已中止安装。")
+    dest = (root / relative).resolve()
+    if root.resolve() not in dest.parents and dest != root.resolve():
+        raise UpdateError("更新包内容异常，已中止安装。")
+    return dest
+
+
+def install_and_relaunch(new_dir: Path, target_dir: Path | None = None) -> None:
+    """Launch a detached helper that swaps the app folder and relaunches it.
+
+    The helper waits for this process (PID) to exit, then moves the live app
+    folder aside, moves the new one into place, relaunches, and deletes the
+    backup. Retries cover files still locked briefly after the process exits.
+    If any step fails the old folder is moved back, so a failed update leaves the
+    previous version working rather than an exe paired with a foreign _internal.
+    Because the app uses a single-instance mutex, the helper must wait for full
+    exit before relaunch. The caller should quit the app immediately after this
+    returns.
     """
     if not is_frozen():
         raise UpdateError("从源码运行时不支持自动安装，请手动下载更新。")
-    old = target_exe or current_exe()
-    if not new_exe.exists():
+    old = target_dir or current_app_dir()
+    if not new_dir.exists() or not (new_dir / EXE_NAME).exists():
         raise UpdateError("更新文件缺失，无法安装。")
 
     paths.ensure_dirs()
@@ -350,7 +420,7 @@ def install_and_relaunch(new_exe: Path, target_exe: Path | None = None) -> None:
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         ) or flags
         subprocess.Popen(
-            ["cmd", "/c", str(helper), pid, str(old), str(new_exe), str(log)],
+            ["cmd", "/c", str(helper), pid, str(old), str(new_dir), str(log)],
             cwd=str(paths.UPDATES_DIR),
             creationflags=creationflags,
             close_fds=True,
@@ -371,12 +441,12 @@ def download_and_install(
 
     Download -> verify (SHA-256 when published) -> extract -> launch helper.
     Raises UpdateError on any failure; on success the caller must quit the app so
-    the helper can replace the exe.
+    the helper can replace the app folder.
     """
     zip_path = download_asset(info, on_progress=on_progress)
     verify_asset(zip_path, info, require_verified=require_verified)
-    new_exe = extract_new_exe(zip_path)
-    install_and_relaunch(new_exe)
+    new_dir = extract_new_app(zip_path)
+    install_and_relaunch(new_dir)
 
 
 # -- internals -------------------------------------------------------------
@@ -398,26 +468,41 @@ def _silent_unlink(path: Path) -> None:
         pass
 
 
+def _silent_rmtree(path: Path) -> None:
+    try:
+        if path.exists():
+            shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def _helper_script() -> str:
-    r"""The detached .cmd that waits for exit, swaps the exe, and relaunches.
+    r"""The detached .cmd that waits for exit, swaps the app folder, relaunches.
 
     Args (passed positionally by ``install_and_relaunch``):
       %1 = PID of the app to wait for
-      %2 = path to the old (currently running) exe
-      %3 = path to the new exe to copy in
+      %2 = path to the live app folder (contains TokenStep.exe and _internal)
+      %3 = path to the staged new app folder
       %4 = log file path
 
     ``ping`` is used as a console-free ~1s sleep (``timeout`` needs a console
-    handle a detached process lacks). The copy is retried because the onefile
-    bootloader keeps the exe locked for a moment after the child PID exits.
+    handle a detached process lacks). Moving the old folder aside is retried
+    because files stay locked briefly after the process exits.
+
+    The swap is ordered so there is always a complete app somewhere: old is
+    renamed to a backup first (failure here changes nothing), then the new folder
+    is moved in. ``move`` only renames within a volume, so a cross-volume staging
+    dir falls back to ``robocopy`` (exit codes below 8 are success). If the move
+    in fails, the backup is restored.
     """
     return (
         "@echo off\r\n"
         "setlocal enableextensions\r\n"
         'set "PID=%~1"\r\n'
-        'set "OLDEXE=%~2"\r\n'
-        'set "NEWEXE=%~3"\r\n'
+        'set "APPDIR=%~2"\r\n'
+        'set "NEWDIR=%~3"\r\n'
         'set "LOGF=%~4"\r\n'
+        'set "BACKUP=%APPDIR%.old-%PID%"\r\n'
         'echo [%date% %time%] update helper started PID=%PID% >> "%LOGF%"\r\n'
         "set /a waited=0\r\n"
         ":waitloop\r\n"
@@ -428,22 +513,39 @@ def _helper_script() -> str:
         ">nul ping -n 2 127.0.0.1\r\n"
         "goto waitloop\r\n"
         ":exited\r\n"
-        'echo [%date% %time%] app exited, replacing exe >> "%LOGF%"\r\n'
+        'echo [%date% %time%] app exited, moving old folder aside >> "%LOGF%"\r\n'
+        'if exist "%BACKUP%" rmdir /S /Q "%BACKUP%" >nul 2>&1\r\n'
         "set /a tries=0\r\n"
-        ":copyloop\r\n"
-        'copy /Y "%NEWEXE%" "%OLDEXE%" >> "%LOGF%" 2>&1\r\n'
-        "if not errorlevel 1 goto copied\r\n"
-        "if %tries% geq 30 goto failed\r\n"
+        ":moveaside\r\n"
+        'move /Y "%APPDIR%" "%BACKUP%" >> "%LOGF%" 2>&1\r\n'
+        "if not errorlevel 1 goto swapin\r\n"
+        "if %tries% geq 30 goto failed_intact\r\n"
         "set /a tries+=1\r\n"
         ">nul ping -n 2 127.0.0.1\r\n"
-        "goto copyloop\r\n"
-        ":copied\r\n"
-        'echo [%date% %time%] replaced, relaunching >> "%LOGF%"\r\n'
-        'start "" "%OLDEXE%"\r\n'
-        'del /Q "%NEWEXE%" >nul 2>&1\r\n'
+        "goto moveaside\r\n"
+        ":swapin\r\n"
+        'echo [%date% %time%] installing new folder >> "%LOGF%"\r\n'
+        'move /Y "%NEWDIR%" "%APPDIR%" >> "%LOGF%" 2>&1\r\n'
+        "if not errorlevel 1 goto installed\r\n"
+        'echo [%date% %time%] move failed, trying robocopy >> "%LOGF%"\r\n'
+        'robocopy "%NEWDIR%" "%APPDIR%" /E /NFL /NDL /NJH /NJS >> "%LOGF%" 2>&1\r\n'
+        "if errorlevel 8 goto rollback\r\n"
+        'rmdir /S /Q "%NEWDIR%" >nul 2>&1\r\n'
+        ":installed\r\n"
+        'if not exist "%APPDIR%\\TokenStep.exe" goto rollback\r\n'
+        'echo [%date% %time%] installed, relaunching >> "%LOGF%"\r\n'
+        'start "" "%APPDIR%\\TokenStep.exe"\r\n'
+        'rmdir /S /Q "%BACKUP%" >nul 2>&1\r\n'
         "goto cleanup\r\n"
-        ":failed\r\n"
-        'echo [%date% %time%] ERROR could not replace exe >> "%LOGF%"\r\n'
+        ":rollback\r\n"
+        'echo [%date% %time%] ERROR install failed, restoring previous version >> "%LOGF%"\r\n'
+        'if exist "%APPDIR%" rmdir /S /Q "%APPDIR%" >nul 2>&1\r\n'
+        'move /Y "%BACKUP%" "%APPDIR%" >> "%LOGF%" 2>&1\r\n'
+        'if exist "%APPDIR%\\TokenStep.exe" start "" "%APPDIR%\\TokenStep.exe"\r\n'
+        "goto cleanup\r\n"
+        ":failed_intact\r\n"
+        'echo [%date% %time%] ERROR could not move app folder; nothing changed >> "%LOGF%"\r\n'
+        'if exist "%APPDIR%\\TokenStep.exe" start "" "%APPDIR%\\TokenStep.exe"\r\n'
         ":cleanup\r\n"
         '(goto) 2>nul & del /Q "%~f0"\r\n'
     )

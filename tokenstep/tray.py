@@ -25,6 +25,12 @@ class TokenStepTray:
     def __init__(self) -> None:
         paths.ensure_dirs()
         collector.ensure_pricing_file()
+        # If autostart is on but points at a previous location (the v0.1.49 onedir
+        # move, or a relocated portable folder), repoint it at this copy.
+        try:
+            autostart.refresh_if_stale()
+        except Exception as exc:  # never block startup on a registry hiccup
+            collector.log_error(exc)
         self.settings = settings_mod.load()
         collector.configure_timezone(self.settings.get("timezone"))
         self.snapshot = collector.load_snapshot_safe()

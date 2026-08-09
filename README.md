@@ -10,7 +10,8 @@ toward a token goal, and keeps a local history dashboard.
 
 This is the Windows port of the macOS TokenStep menu-bar app. It reuses the same
 cross-platform collector logic and matches the same data format, so the two stay
-in sync conceptually. **Kept in sync through macOS v0.1.48.**
+in sync conceptually. **Kept in sync through macOS v0.1.48**; v0.1.49 is a
+Windows-specific packaging change.
 
 > **Credit & thanks:** This is a community **Windows port** of
 > [TokenStep](https://github.com/Backtthefuture/TokenStep) (macOS) by **AI产品黄叔
@@ -22,10 +23,28 @@ in sync conceptually. **Kept in sync through macOS v0.1.48.**
 
 Grab the latest **`TokenStep-<version>-win64.zip`** from
 [Releases](https://github.com/jsun2020/TokenStep-Windows/releases), unzip, and run
-`TokenStep.exe` — no install, no Python required. (The .exe is unsigned, so Windows
-SmartScreen may warn on first run: **More info → Run anyway**.)
+**`TokenStep\TokenStep.exe`** — no install, no Python required. (The .exe is unsigned, so
+Windows SmartScreen may warn on first run: **More info → Run anyway**.)
+
+Keep the `TokenStep` folder together: the exe loads its runtime from the `_internal`
+folder beside it. Move or copy the whole folder, not just the .exe.
+
+> **Updating from 0.1.48 or earlier:** 0.1.49 changed the package from a single .exe to a
+> folder, and older versions' auto-update can only replace a single file. Download the zip
+> once by hand and run the new `TokenStep\TokenStep.exe`; your history in
+> `%APPDATA%\TokenStep` is untouched, and auto-update works normally from 0.1.49 on.
 
 ## What's new (synced from macOS)
+
+- **0.1.49** — **TokenStep starts about 15x faster.** The app used to ship as one
+  self-extracting .exe, which unpacked its entire 32 MB payload into `%TEMP%` on every
+  single launch — 1,641 files, each one inspected by endpoint security. That took
+  **15–17 seconds** before the tray icon could even appear, and *none* of it was doing
+  any actual work: the same collection from plain Python took 1 second. The app now ships
+  as a folder that loads in place, so startup is **~1.0 second** — the floor, with the
+  unpacking gone entirely. The download is the same size (~32 MB); the extracted folder is
+  larger, which is the whole trade. Auto-update now replaces the entire app folder, and
+  rolls back to the previous version if anything goes wrong mid-swap.
 
 - **0.1.48** — Synced with the macOS 0.1.46–0.1.48 line: **the tray got much cheaper
   to leave running.** Until now every refresh re-read all of your Codex and Claude Code
@@ -121,7 +140,7 @@ SmartScreen may warn on first run: **More info → Run anyway**.)
   Windows port keeps its tray + HTML dashboard and green identity.
 - **0.1.15** — **In-app auto-update** (parity with macOS). When a newer release is
   found, the tray's *立即更新* downloads the win64 zip, verifies its **SHA-256** (when
-  the release publishes one), swaps the portable `TokenStep.exe` via a small helper,
+  the release publishes one), swaps the portable app folder via a small helper,
   and relaunches — no manual unzip/replace. It asks before downloading by default
   (toggle: 下载前先询问) and you can require a verified checksum (仅安装校验通过的版本).
   Running from source instead of the built .exe falls back to opening the download page.
@@ -225,9 +244,16 @@ last run. Add `--force` to re-read everything regardless.
 .\build.ps1
 ```
 
-Produces a single-file, windowed `dist\TokenStep.exe` with no Python install
-required on the target machine. Double-click it, or drop a shortcut in
-`shell:startup` (or enable **开机自启** in Settings) to run at login.
+Produces a windowed `dist\TokenStep\TokenStep.exe` plus its `_internal` runtime, and
+packages both into `dist\TokenStep-<version>-win64.zip`. No Python install is required on
+the target machine. Double-click the exe, or drop a shortcut in `shell:startup` (or enable
+**开机自启** in Settings) to run at login.
+
+The build deliberately uses PyInstaller's `--onedir` rather than `--onefile`: a onefile
+exe re-unpacks its whole payload into `%TEMP%` on every launch, which measured 15–17 s
+per start on a machine with endpoint security, against ~1.0 s for onedir. `build.ps1`
+reads the finished zip back and fails if `TokenStep/TokenStep.exe` or `_internal` is
+missing, so a package that could not start never ships.
 
 ## Data locations
 

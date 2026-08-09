@@ -87,16 +87,78 @@ def test_verify_asset(tmp: Path) -> None:
         raise AssertionError("mismatched sha256 should raise UpdateError")
 
 
-def test_extract_new_exe(tmp: Path, monkeypatch) -> None:
-    # Point the updater's UPDATES_DIR at the temp dir.
+def test_extract_new_app_brings_the_whole_runtime(tmp: Path, monkeypatch) -> None:
+    # The release zip stages the app folder beside the README. Extraction must
+    # return a directory holding BOTH the exe and its _internal runtime -- an exe
+    # alone would be paired with the old version's _internal and fail to start.
     monkeypatch_updates_dir(tmp)
-    zip_path = tmp / "TokenStep-0.1.15-win64.zip"
+    zip_path = tmp / "TokenStep-0.1.49-win64.zip"
     with zipfile.ZipFile(zip_path, "w") as zf:
-        zf.writestr("TokenStep-0.1.15-win64/TokenStep.exe", b"MZnewbinary")
-        zf.writestr("TokenStep-0.1.15-win64/README.md", b"readme")
-    out = updater.extract_new_exe(zip_path)
-    assert out.exists()
-    assert out.read_bytes() == b"MZnewbinary"
+        zf.writestr("TokenStep/TokenStep.exe", b"MZnewbinary")
+        zf.writestr("TokenStep/_internal/base_library.zip", b"runtime")
+        zf.writestr("TokenStep/_internal/tokenstep/collector.pyc", b"code")
+        zf.writestr("README.md", b"readme")
+    out = updater.extract_new_app(zip_path)
+    assert out.is_dir()
+    assert (out / "TokenStep.exe").read_bytes() == b"MZnewbinary"
+    assert (out / "_internal" / "base_library.zip").read_bytes() == b"runtime"
+    assert (out / "_internal" / "tokenstep" / "collector.pyc").exists()
+    # The README sits outside the app folder and must not be dragged in.
+    assert not (out / "README.md").exists()
+
+
+def test_extract_handles_backslash_zip_entries(tmp: Path) -> None:
+    # LL-032: PowerShell Compress-Archive and .NET ZipFile write BACKSLASH entry
+    # separators on Windows, which broke path matching in past projects. This is
+    # an end-to-end guard that such an archive still installs.
+    #
+    # Note on what this does NOT prove: CPython's ZipInfo rewrites os.sep to "/"
+    # when *reading* on Windows, so updater._zip_name is already redundant here
+    # (breaking it does not fail this test). It is kept as cheap insurance for
+    # non-Windows hosts, where os.sep is "/" and backslashes survive verbatim.
+    # The raw-bytes assertion below is what proves the fixture is genuine.
+    monkeypatch_updates_dir(tmp)
+    zip_path = tmp / "backslash.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        # ZipInfo's constructor rewrites os.sep to "/", so passing a backslash
+        # name to writestr would silently produce a normal archive and test
+        # nothing. Set .filename afterwards to get a genuine backslash entry.
+        for name, data in (
+            ("TokenStep\\TokenStep.exe", b"MZnewbinary"),
+            ("TokenStep\\_internal\\base_library.zip", b"runtime"),
+        ):
+            info = zipfile.ZipInfo("placeholder")
+            info.filename = name
+            zf.writestr(info, data)
+    # Read the archive as bytes: the stored names really do contain backslashes,
+    # even though ZipFile hides that from namelist() on Windows.
+    assert b"TokenStep\\TokenStep.exe" in zip_path.read_bytes(), (
+        "fixture is not backslash-authored; the test would prove nothing"
+    )
+
+    out = updater.extract_new_app(zip_path)
+    assert (out / "TokenStep.exe").read_bytes() == b"MZnewbinary"
+    assert (out / "_internal" / "base_library.zip").read_bytes() == b"runtime"
+
+
+def test_extract_rejects_zip_slip(tmp: Path) -> None:
+    monkeypatch_updates_dir(tmp)
+    # Start from a known state: if a previous run (or a deliberately broken guard)
+    # left the escaped file behind, the assertion below must still mean something.
+    escaped = tmp.parent / "escaped.txt"
+    if escaped.exists():
+        escaped.unlink()
+    zip_path = tmp / "evil.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("TokenStep/TokenStep.exe", b"MZ")
+        zf.writestr("TokenStep/../../escaped.txt", b"pwned")
+    try:
+        updater.extract_new_app(zip_path)
+    except updater.UpdateError:
+        pass
+    else:
+        raise AssertionError("path escaping the target dir should raise UpdateError")
+    assert not (tmp.parent / "escaped.txt").exists()
 
 
 def test_extract_missing_exe_raises(tmp: Path) -> None:
@@ -105,11 +167,41 @@ def test_extract_missing_exe_raises(tmp: Path) -> None:
     with zipfile.ZipFile(zip_path, "w") as zf:
         zf.writestr("README.md", b"no exe here")
     try:
-        updater.extract_new_exe(zip_path)
+        updater.extract_new_app(zip_path)
     except updater.UpdateError:
         pass
     else:
         raise AssertionError("missing TokenStep.exe should raise UpdateError")
+
+
+def test_install_rejects_app_dir_without_exe(tmp: Path) -> None:
+    # A staged folder missing the exe must be refused BEFORE the helper moves the
+    # live app aside; otherwise the swap would leave no runnable app at all.
+    #
+    # Running from source, install_and_relaunch raises "not frozen" first -- so a
+    # bare `except UpdateError` here would pass even with the check deleted. Force
+    # frozen and assert the specific message, or the test is vacuous.
+    monkey = _Monkey()
+    monkey.setattr(updater, "is_frozen", lambda: True)
+    launched: list = []
+    monkey.setattr(updater.subprocess, "Popen", lambda *a, **k: launched.append(a))
+    try:
+        staged = tmp / "TokenStep-new"
+        (staged / "_internal").mkdir(parents=True)
+        try:
+            updater.install_and_relaunch(staged, target_dir=tmp / "app")
+        except updater.UpdateError as exc:
+            assert "更新文件缺失" in str(exc), f"raised for the wrong reason: {exc}"
+        else:
+            raise AssertionError("staged folder without TokenStep.exe should raise")
+        assert not launched, "the install helper must not be launched"
+
+        # Control: with the exe present the same call proceeds to launch the helper.
+        (staged / "TokenStep.exe").write_bytes(b"MZ")
+        updater.install_and_relaunch(staged, target_dir=tmp / "app")
+        assert launched, "a complete staged folder should launch the install helper"
+    finally:
+        monkey.undo()
 
 
 def test_helper_script_shape() -> None:
@@ -117,11 +209,26 @@ def test_helper_script_shape() -> None:
     # Console-free sleep (a detached process has no console for `timeout`).
     assert "ping -n 2 127.0.0.1" in script
     assert "timeout" not in script
-    # Waits, copies, relaunches, self-deletes.
+    # Waits, swaps the whole app folder, relaunches, self-deletes.
     assert "tasklist" in script
-    assert 'copy /Y "%NEWEXE%" "%OLDEXE%"' in script
-    assert 'start "" "%OLDEXE%"' in script
+    assert 'move /Y "%APPDIR%" "%BACKUP%"' in script
+    assert 'move /Y "%NEWDIR%" "%APPDIR%"' in script
+    assert 'start "" "%APPDIR%\\TokenStep.exe"' in script
     assert 'del /Q "%~f0"' in script
+    # It must never copy a lone exe over the app -- that is the stale-_internal bug.
+    assert "%NEWEXE%" not in script
+
+    # Ordering is the safety property: the old folder is renamed aside BEFORE the
+    # new one moves in, and a failed install restores the backup. Without this a
+    # mid-swap failure leaves no working app.
+    aside = script.index('move /Y "%APPDIR%" "%BACKUP%"')
+    swapin = script.index('move /Y "%NEWDIR%" "%APPDIR%"')
+    assert aside < swapin, "old app must be moved aside before the new one moves in"
+    assert ":rollback" in script
+    assert 'move /Y "%BACKUP%" "%APPDIR%"' in script
+    # Cross-volume staging: `move` cannot rename a directory across volumes.
+    assert "robocopy" in script
+    assert "if errorlevel 8" in script
     # CRLF line endings for cmd.exe.
     assert "\r\n" in script
     # Pure ASCII (CLAUDE.md: no non-ASCII in shell literals on Windows).
