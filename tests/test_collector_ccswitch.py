@@ -320,11 +320,15 @@ def test_retain_all_history_disables_cutoff() -> None:
     collector.save_cache = lambda cache: None
     collector.load_snapshot_safe = lambda: {}
     try:
-        collector.collect_all({"retain_all_history": True, "history_days": 180})
+        collector.collect_all(
+            {"retain_all_history": True, "history_days": 180, "include_agent_host_estimates": False}
+        )
         assert captured["codex"] is None, captured
         assert captured["claude"] is None, captured
 
-        collector.collect_all({"retain_all_history": False, "history_days": 180})
+        collector.collect_all(
+            {"retain_all_history": False, "history_days": 180, "include_agent_host_estimates": False}
+        )
         assert captured["codex"] is not None
         assert captured["claude"] is not None
     finally:

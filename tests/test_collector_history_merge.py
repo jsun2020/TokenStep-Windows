@@ -230,7 +230,9 @@ def _collect_all_with(previous: dict, codex_meta: dict, codex_records: list[dict
     collector.save_cache = lambda cache: None
     collector.load_snapshot_safe = lambda: previous
     try:
-        return collector.collect_all({"history_days": 180})
+        return collector.collect_all(
+            {"history_days": 180, "include_agent_host_estimates": False}
+        )
     finally:
         (
             collector.collect_codex,

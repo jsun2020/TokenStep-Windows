@@ -11,7 +11,8 @@ toward a token goal, and keeps a local history dashboard.
 This is the Windows port of the macOS TokenStep menu-bar app. It reuses the same
 cross-platform collector logic and matches the same data format, so the two stay
 in sync conceptually. **Kept in sync through macOS v0.1.48**; v0.1.49 is a
-Windows-specific packaging change.
+Windows-specific packaging change and v0.1.50 is a Windows-only feature (Cursor /
+Grok Build usage, estimated).
 
 > **Credit & thanks:** This is a community **Windows port** of
 > [TokenStep](https://github.com/Backtthefuture/TokenStep) (macOS) by **AI产品黄叔
@@ -35,6 +36,27 @@ folder beside it. Move or copy the whole folder, not just the .exe.
 > `%APPDATA%\TokenStep` is untouched, and auto-update works normally from 0.1.49 on.
 
 ## What's new (synced from macOS)
+
+- **0.1.50** *(Windows-only)* — **Cursor and Grok Build join the step count — as
+  estimates.** Neither app records real per-request token usage on disk (Cursor's own
+  `tokenCount` fields are all zero and its dashboard API needs a DPoP-bound token that
+  cannot be replayed; Grok Build keeps only the conversation and a few context-window
+  snapshots), so TokenStep measures what *is* there: the full conversation stored in
+  `~/.grok/agent-host-daemon/sessions/*/session.sqlite`, the one host both agents use.
+  The session's `origin` tells the two apps apart (`migrated-from-renderer-*` = Cursor,
+  `host-native` = Grok Build), so nothing is counted twice.
+  How the number is built: every assistant message is one model call; call *k* of *N*
+  is assumed to have re-sent the fixed prompt (system + tools + skills, **measured** from
+  the context-window snapshot in the same file, ~29k by default) plus the first *k/N* of
+  the conversation, capped at the 300k context window. Text is counted at 4 ASCII chars
+  or 1 non-ASCII char per token; hidden reasoning is not counted. A session has no
+  per-message clock, so its total is spread over the prompts that carry a `<timestamp>`
+  tag. Treat the result as an order-of-magnitude figure, not a bill: it is labelled
+  *(估算)* in the dashboard and the data-source list, shows in its own blue / purple
+  columns, and can be switched off in **Settings → 统计 Cursor / Grok Build**. Only
+  counts are stored — conversation text is measured and discarded, never kept or
+  uploaded. Because daily history is a high-water mark (0.1.44), turning it off later
+  does not erase days already recorded.
 
 - **0.1.49** — **TokenStep starts about 15x faster.** The app used to ship as one
   self-extracting .exe, which unpacked its entire 32 MB payload into `%TEMP%` on every
@@ -180,9 +202,13 @@ folder beside it. Move or copy the whole folder, not just the .exe.
 On Windows, `~` is your user folder (e.g. `C:\Users\<you>`), so these are exactly
 the same locations the agents already write to.
 
-> **Privacy:** TokenStep only reads usage *metadata* — date, model, client name,
-> and token counts. It never reads or uploads your code, prompts, or conversation
-> content. All data stays on your machine.
+> **Privacy:** For Codex, Claude Code and CC Switch, TokenStep only reads usage
+> *metadata* — date, model, client name, and token counts. The one exception is the
+> estimated Cursor / Grok Build source (0.1.50, can be switched off in Settings):
+> those apps keep no usage records, so it measures the *length* of the locally stored
+> conversation and keeps only the resulting counts. Nothing — code, prompts, or
+> conversation text — is ever stored by TokenStep or uploaded. All data stays on your
+> machine.
 
 ## Features
 

@@ -29,6 +29,8 @@ SETTINGS_JSON = CONFIG_DIR / "settings.json"
 PRICING_JSON = CONFIG_DIR / "pricing.json"
 CACHE_DIR = ROOT / "cache"
 COLLECTOR_CACHE_JSON = CACHE_DIR / "collector-cache.json"
+# Per-session estimates for Cursor / Grok Build (see agent_host.py).
+AGENT_HOST_CACHE_JSON = CACHE_DIR / "agent-host-cache.json"
 # Records what the source logs looked like the last time a collection actually
 # ran, so an unchanged refresh can be skipped instead of re-read (macOS 0.1.48).
 COLLECTION_CHECKPOINT_JSON = CACHE_DIR / "collection-checkpoint.json"

@@ -29,6 +29,9 @@ DEFAULTS: dict[str, Any] = {
     # older than the history window. Off by default — the window keeps refreshes
     # fast on large log sets; turn on to preserve all-time cumulative totals.
     "retain_all_history": False,
+    # Windows-only: include ESTIMATED Cursor / Grok Build usage read from the local
+    # agent-host session databases (neither app records real per-request usage).
+    "include_agent_host_estimates": True,
 }
 
 VALID_INTERVALS = {0, 60, 300, 900}
@@ -39,6 +42,7 @@ _BOOL_KEYS = (
     "ask_before_downloading_updates",
     "require_verified_updates",
     "retain_all_history",
+    "include_agent_host_estimates",
 )
 
 

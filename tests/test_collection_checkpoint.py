@@ -126,8 +126,12 @@ def test_collection_state_tracks_the_real_source_files(tmp: Path) -> None:
         collector.claude_code_session_paths,
         collector._cc_switch_db_path,
         collector.paths.PRICING_JSON,
+        collector.agent_host.source_file_paths,
     )
     try:
+        # Cursor / Grok Build session files are covered in test_agent_host.py;
+        # keep this test off the developer's real ~/.grok.
+        collector.agent_host.source_file_paths = lambda: []  # type: ignore[assignment]
         collector.codex_session_paths = lambda: [str(codex)]  # type: ignore[assignment]
         collector.claude_code_session_paths = lambda: [str(claude)]  # type: ignore[assignment]
         collector._cc_switch_db_path = lambda: None  # type: ignore[assignment]
@@ -163,6 +167,7 @@ def test_collection_state_tracks_the_real_source_files(tmp: Path) -> None:
             collector.claude_code_session_paths,
             collector._cc_switch_db_path,
             collector.paths.PRICING_JSON,
+            collector.agent_host.source_file_paths,
         ) = saved  # type: ignore[assignment]
 
 

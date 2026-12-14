@@ -5,8 +5,11 @@ Ported from the macOS TokenStep Python collector. The reading logic is already
 cross-platform (Path.home(), glob, sqlite); this module adapts the inputs/outputs
 to the Windows %APPDATA% layout and exposes helper functions for the tray app.
 
-Privacy: only usage metadata (date, model, client name, token counts) is read.
-Code, prompts, and conversation content are never read or stored.
+Privacy: only usage metadata (date, model, client name, token counts) is stored.
+Code, prompts, and conversation content are never stored or uploaded. The one
+exception to "never read" is the ESTIMATED Cursor / Grok Build source
+(agent_host.py): those apps record no usage, so it measures the length of the
+locally stored conversation and keeps only the resulting counts.
 """
 from __future__ import annotations
 
@@ -21,7 +24,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from . import paths
+from . import agent_host, paths
 
 # Codex token accounting revision (macOS 0.1.45). Bumped whenever the way Codex
 # usage is derived changes in a way that makes previously stored totals stale.
@@ -50,6 +53,9 @@ TOOL_COLORS = {
     "Claude Code via CC Switch": "#1A7F4B",
     "Codex via CC Switch": "#3FB950",
     "Gemini via CC Switch": "#2C8C7C",
+    # Estimated from local agent-host sessions (see agent_host.py).
+    agent_host.TOOL_CURSOR: "#1F6FEB",
+    agent_host.TOOL_GROK: "#8250DF",
 }
 
 # Bumped when the shipped default rates change. The live
@@ -2346,8 +2352,14 @@ def _now_timestamp() -> float:
     return dt.datetime.now(_LOCAL_TZ).timestamp()
 
 
-def _source_file_states() -> list[list[Any]]:
+def _include_agent_host(settings: dict[str, Any] | None) -> bool:
+    return bool((settings or {}).get("include_agent_host_estimates", True))
+
+
+def _source_file_states(include_agent_host: bool = True) -> list[list[Any]]:
     candidates = codex_session_paths() + claude_code_session_paths()
+    if include_agent_host:
+        candidates += agent_host.source_file_paths()
     db = _cc_switch_db_path()
     if db:
         candidates.append(str(db))
@@ -2380,11 +2392,12 @@ def collection_state(settings: dict[str, Any] | None = None) -> dict[str, Any]:
         "schema_version": COLLECTION_STATE_SCHEMA_VERSION,
         "history_days": history_days,
         "retain_all_history": bool(conf.get("retain_all_history")),
+        "include_agent_host_estimates": _include_agent_host(conf),
         "timezone": _TZ_NAME,
         # A day rollover closes yesterday's row and opens today's, so it must
         # invalidate the checkpoint even when not a single log line moved.
         "window_day": dt.datetime.now(_LOCAL_TZ).date().isoformat(),
-        "files": _source_file_states(),
+        "files": _source_file_states(_include_agent_host(conf)),
     }
 
 
@@ -2491,8 +2504,22 @@ def collect_all(
         codex_records + claude_records, cc_switch_records
     )
     cc_switch_meta = _annotate_cc_switch_meta(cc_switch_meta, dedup)
-    result = aggregate(dedup["records"], pricing)
-    result["rhythms"] = compute_rhythms(dedup["records"])
+    all_records = list(dedup["records"])
+    agent_host_meta: dict[str, Any] = {"status": "disabled", "estimated": True}
+    if _include_agent_host(settings):
+        # Estimated Cursor / Grok Build usage. Kept out of cross-source dedup: it
+        # reads a different store than any native log, so nothing can overlap.
+        try:
+            agent_records, agent_host_meta = agent_host.collect(
+                _LOCAL_TZ, modified_since=cutoff
+            )
+            for record in agent_records:
+                record["model"] = model_key(record.get("model"))
+            all_records.extend(agent_records)
+        except Exception:
+            agent_host_meta = {"status": "error", "estimated": True}
+    result = aggregate(all_records, pricing)
+    result["rhythms"] = compute_rhythms(all_records)
     # Preserve historical per-day aggregates. A pure recompute-from-current-logs
     # makes cumulative / active-day / goal-met counts shrink as upstream logs
     # rotate or expire (e.g. the CC Switch proxy DB dropping to zero rows). Merge
@@ -2523,6 +2550,7 @@ def collect_all(
         "Codex": codex_meta,
         "Claude Code": claude_meta,
         "CC Switch Proxy": cc_switch_meta,
+        "Cursor / Grok Build (estimated)": agent_host_meta,
     }
     return result
 

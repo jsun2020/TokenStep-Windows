@@ -14,6 +14,8 @@ from typing import Any
 
 CODEX_COLOR = "#2DA44E"
 CLAUDE_COLOR = "#216E39"
+CURSOR_COLOR = "#1F6FEB"
+GROK_COLOR = "#8250DF"
 
 
 def _json_for_html(data: Any) -> str:
@@ -181,6 +183,8 @@ def render_dashboard(data: dict[str, Any], view: dict[str, Any] | None = None) -
       <div class="legend">
         <span><i class="dot" style="background:var(--codex)"></i>Codex</span>
         <span><i class="dot" style="background:var(--claude)"></i>Claude Code</span>
+        <span><i class="dot" style="background:{CURSOR_COLOR}"></i>Cursor（估算）</span>
+        <span><i class="dot" style="background:{GROK_COLOR}"></i>Grok Build（估算）</span>
         <span style="color:#9ca3af">细线是每日目标</span>
       </div>
       <div class="chart-wrap">
@@ -192,6 +196,7 @@ def render_dashboard(data: dict[str, Any], view: dict[str, Any] | None = None) -
     <section class="panel">
       <h2>按客户端</h2>
       <div class="rows" id="tools"></div>
+      <div class="note" id="estimateNote" style="display:none;margin-top:10px;color:#9ca3af;font-size:12px">Cursor / Grok Build 没有官方用量记录，数字由本机对话内容估算（含提示词重复发送与缓存读取），仅供参考。</div>
     </section>
 
     <section class="panel">
@@ -204,7 +209,7 @@ def render_dashboard(data: dict[str, Any], view: dict[str, Any] | None = None) -
       <div style="overflow:auto">
         <table>
           <thead>
-            <tr><th>日期</th><th>Codex</th><th>Claude Code</th><th>合计</th><th>预估成本</th></tr>
+            <tr><th>日期</th><th>Codex</th><th>Claude Code</th><th>Cursor</th><th>Grok Build</th><th>合计</th><th>预估成本</th></tr>
           </thead>
           <tbody id="dailyRows"></tbody>
         </table>
@@ -222,8 +227,9 @@ def render_dashboard(data: dict[str, Any], view: dict[str, Any] | None = None) -
     window.VIEW = {inline_view};
     const data = window.USAGE_DATA;
     const view = window.VIEW || {{}};
-    const colors = {{ "Codex": "{CODEX_COLOR}", "Claude Code": "{CLAUDE_COLOR}" }};
-    const tools = ["Codex", "Claude Code"];
+    const colors = {{ "Codex": "{CODEX_COLOR}", "Claude Code": "{CLAUDE_COLOR}", "Cursor": "{CURSOR_COLOR}", "Grok Build": "{GROK_COLOR}" }};
+    const tools = ["Codex", "Claude Code", "Cursor", "Grok Build"];
+    const estimatedTools = new Set(["Cursor", "Grok Build"]);
 
     function trimNum(s) {{ return String(s).replace(/\\.0+$/, "").replace(/(\\.\\d*?)0+$/, "$1"); }}
     function fmtTokens(n) {{
@@ -292,7 +298,10 @@ def render_dashboard(data: dict[str, Any], view: dict[str, Any] | None = None) -
         </div>`;
       }}).join("");
     }}
-    renderRows("tools", data.tools, row => row.tool);
+    renderRows("tools", data.tools, row => row.tool + (estimatedTools.has(row.tool) ? "（估算）" : ""));
+    if ((data.tools || []).some(row => estimatedTools.has(row.tool))) {{
+      document.getElementById("estimateNote").style.display = "block";
+    }}
     renderRows("models", data.models, row => row.model);
 
     const dailyRows = document.getElementById("dailyRows");
@@ -301,6 +310,8 @@ def render_dashboard(data: dict[str, Any], view: dict[str, Any] | None = None) -
         <td>${{shortDate(day.date)}}</td>
         <td>${{day.tools && day.tools.Codex ? fmtTokens(day.tools.Codex) : "—"}}</td>
         <td>${{day.tools && day.tools["Claude Code"] ? fmtTokens(day.tools["Claude Code"]) : "—"}}</td>
+        <td>${{day.tools && day.tools.Cursor ? fmtTokens(day.tools.Cursor) : "—"}}</td>
+        <td>${{day.tools && day.tools["Grok Build"] ? fmtTokens(day.tools["Grok Build"]) : "—"}}</td>
         <td class="total">${{fmtTokens(day.total_tokens)}}</td>
         <td>${{fmtMoney(day.cost)}}</td>
       </tr>
@@ -309,7 +320,7 @@ def render_dashboard(data: dict[str, Any], view: dict[str, Any] | None = None) -
     const sources = document.getElementById("sources");
     sources.innerHTML = Object.entries(data.sources || {{}}).map(([name, meta]) => `
       <div class="source">
-        <b>${{name}}</b>
+        <b>${{name}}</b>${{meta.estimated ? " <small>（估算）</small>" : ""}}
         状态：${{meta.status || "unknown"}}<br>
         文件：${{meta.files || 0}} · 记录：${{meta.records || 0}}
       </div>
