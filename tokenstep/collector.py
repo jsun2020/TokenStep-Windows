@@ -24,7 +24,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from . import agent_host, paths
+from . import agent_host, paths, workbuddy
 
 # Codex token accounting revision (macOS 0.1.45). Bumped whenever the way Codex
 # usage is derived changes in a way that makes previously stored totals stale.
@@ -56,6 +56,8 @@ TOOL_COLORS = {
     # Estimated from local agent-host sessions (see agent_host.py).
     agent_host.TOOL_CURSOR: "#1F6FEB",
     agent_host.TOOL_GROK: "#8250DF",
+    # Real usage read from WorkBuddy's own session logs (see workbuddy.py).
+    workbuddy.TOOL_NAME: "#E36209",
 }
 
 # Bumped when the shipped default rates change. The live
@@ -1382,6 +1384,48 @@ def collect_claude_code(
     }
 
 
+def collect_workbuddy(
+    cache: dict[str, Any],
+    live_paths: set[str],
+    modified_since: float | None = None,
+    *,
+    full_validation: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """WorkBuddy usage (real, from ~/.workbuddy session logs), cached per file.
+
+    One usage line per model response, keyed by its message id. The key is also
+    applied ACROSS files so a forked session replaying old lines is not counted
+    twice.
+    """
+    paths_list = [p for p in workbuddy.session_paths() if not _too_old(p, modified_since)]
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for path in paths_list:
+        live_paths.add(path)
+        file_records = cached_records(
+            cache, path, workbuddy.TOOL_NAME, full_validation=full_validation
+        )
+        if file_records is None:
+            try:
+                file_records = workbuddy.scan_session_file(path)
+            except Exception:
+                # Don't cache a partial/failed read; try again next refresh.
+                continue
+            store_records(cache, path, workbuddy.TOOL_NAME, file_records)
+        for record in file_records:
+            response_id = record.get("response_id")
+            if response_id:
+                if response_id in seen:
+                    continue
+                seen.add(response_id)
+            records.append(record)
+    return records, {
+        "status": "ok" if records else "missing",
+        "files": len(paths_list),
+        "records": len(records),
+    }
+
+
 def _cc_switch_tool_name(app_type: str | None) -> str:
     """Map a CC Switch app_type to a display tool name (mirrors macOS)."""
     value = (app_type or "unknown").strip()
@@ -2356,8 +2400,16 @@ def _include_agent_host(settings: dict[str, Any] | None) -> bool:
     return bool((settings or {}).get("include_agent_host_estimates", True))
 
 
-def _source_file_states(include_agent_host: bool = True) -> list[list[Any]]:
+def _include_workbuddy(settings: dict[str, Any] | None) -> bool:
+    return bool((settings or {}).get("include_workbuddy", True))
+
+
+def _source_file_states(
+    include_agent_host: bool = True, include_workbuddy: bool = True
+) -> list[list[Any]]:
     candidates = codex_session_paths() + claude_code_session_paths()
+    if include_workbuddy:
+        candidates += workbuddy.session_paths()
     if include_agent_host:
         candidates += agent_host.source_file_paths()
     db = _cc_switch_db_path()
@@ -2393,11 +2445,12 @@ def collection_state(settings: dict[str, Any] | None = None) -> dict[str, Any]:
         "history_days": history_days,
         "retain_all_history": bool(conf.get("retain_all_history")),
         "include_agent_host_estimates": _include_agent_host(conf),
+        "include_workbuddy": _include_workbuddy(conf),
         "timezone": _TZ_NAME,
         # A day rollover closes yesterday's row and opens today's, so it must
         # invalidate the checkpoint even when not a single log line moved.
         "window_day": dt.datetime.now(_LOCAL_TZ).date().isoformat(),
-        "files": _source_file_states(_include_agent_host(conf)),
+        "files": _source_file_states(_include_agent_host(conf), _include_workbuddy(conf)),
     }
 
 
@@ -2505,6 +2558,17 @@ def collect_all(
     )
     cc_switch_meta = _annotate_cc_switch_meta(cc_switch_meta, dedup)
     all_records = list(dedup["records"])
+    workbuddy_meta: dict[str, Any] = {"status": "disabled"}
+    if _include_workbuddy(settings):
+        # Real WorkBuddy usage. Kept out of cross-source dedup: it is its own
+        # app with its own log, so no proxy row can duplicate it.
+        try:
+            workbuddy_records, workbuddy_meta = collect_workbuddy(
+                cache, live_paths, modified_since=cutoff, full_validation=force_full_validation
+            )
+            all_records.extend(workbuddy_records)
+        except Exception:
+            workbuddy_meta = {"status": "error"}
     agent_host_meta: dict[str, Any] = {"status": "disabled", "estimated": True}
     if _include_agent_host(settings):
         # Estimated Cursor / Grok Build usage. Kept out of cross-source dedup: it
@@ -2550,6 +2614,7 @@ def collect_all(
         "Codex": codex_meta,
         "Claude Code": claude_meta,
         "CC Switch Proxy": cc_switch_meta,
+        "WorkBuddy": workbuddy_meta,
         "Cursor / Grok Build (estimated)": agent_host_meta,
     }
     return result

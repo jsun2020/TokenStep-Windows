@@ -458,6 +458,7 @@ def _collect_all(settings: dict) -> dict:
         "collect_codex",
         "collect_claude_code",
         "collect_cc_switch_proxy",
+        "collect_workbuddy",
         "load_cache_state",
         "save_cache",
         "load_snapshot_safe",
@@ -467,6 +468,9 @@ def _collect_all(settings: dict) -> dict:
         [], {"status": "missing", "files": 0, "records": 0}
     )
     collector.collect_claude_code = lambda cache, live, modified_since=None, **kw: (
+        [], {"status": "missing", "files": 0, "records": 0}
+    )
+    collector.collect_workbuddy = lambda cache, live, modified_since=None, **kw: (
         [], {"status": "missing", "files": 0, "records": 0}
     )
     collector.collect_cc_switch_proxy = lambda database=None: (

@@ -11,8 +11,8 @@ toward a token goal, and keeps a local history dashboard.
 This is the Windows port of the macOS TokenStep menu-bar app. It reuses the same
 cross-platform collector logic and matches the same data format, so the two stay
 in sync conceptually. **Kept in sync through macOS v0.1.48**; v0.1.49 is a
-Windows-specific packaging change and v0.1.50 is a Windows-only feature (Cursor /
-Grok Build usage, estimated).
+Windows-specific packaging change; v0.1.50 (Cursor / Grok Build usage, estimated)
+and v0.1.51 (WorkBuddy usage) are Windows-only features.
 
 > **Credit & thanks:** This is a community **Windows port** of
 > [TokenStep](https://github.com/Backtthefuture/TokenStep) (macOS) by **AI产品黄叔
@@ -37,6 +37,20 @@ folder beside it. Move or copy the whole folder, not just the .exe.
 
 ## What's new (synced from macOS)
 
+- **0.1.51** *(Windows-only)* — **WorkBuddy joins the step count — with real numbers.**
+  Unlike Cursor / Grok Build, WorkBuddy (CodeBuddy-based) writes the provider's own
+  usage block next to every model response in
+  `~/.workbuddy/projects/<project>/<session>.jsonl`, so nothing is estimated: input
+  (cache included), output, cached-read and reasoning tokens are read as reported.
+  `prompt_tokens` already contains the cached part and `completion_tokens` the
+  reasoning, the same convention as Codex, so the total is input + output with no
+  double counting. Only one line per response carries usage; the response's
+  `messageId` is the dedup key, applied across files too, so a forked session that
+  replays old lines cannot count twice. Cost uses the shared pricing table (the
+  `glm` rate by default; edit `pricing.json` for the models you use). Shown in its
+  own orange colour in the chart, the per-client list, the daily table and the data
+  sources; switch it off in Settings ("统计 WorkBuddy"). History already recorded
+  is kept when you turn it off.
 - **0.1.50** *(Windows-only)* — **Cursor and Grok Build join the step count — as
   estimates.** Neither app records real per-request token usage on disk (Cursor's own
   `tokenCount` fields are all zero and its dashboard API needs a DPoP-bound token that
@@ -198,11 +212,13 @@ folder beside it. Move or copy the whole folder, not just the .exe.
 - **Codex** — token metadata from `~/.codex/sessions/**/*.jsonl` (SQLite fallback)
 - **CC Switch Proxy** — per-request token counts from the CC Switch proxy log
   (`~/.cc-switch/cc-switch.db`, also checked under `%APPDATA%`), when present
+- **WorkBuddy** — real per-response usage from `~/.workbuddy/projects/**/*.jsonl`
+  (0.1.51, can be switched off in Settings)
 
 On Windows, `~` is your user folder (e.g. `C:\Users\<you>`), so these are exactly
 the same locations the agents already write to.
 
-> **Privacy:** For Codex, Claude Code and CC Switch, TokenStep only reads usage
+> **Privacy:** For Codex, Claude Code, CC Switch and WorkBuddy, TokenStep only reads usage
 > *metadata* — date, model, client name, and token counts. The one exception is the
 > estimated Cursor / Grok Build source (0.1.50, can be switched off in Settings):
 > those apps keep no usage records, so it measures the *length* of the locally stored

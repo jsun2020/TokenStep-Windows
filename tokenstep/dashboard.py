@@ -16,6 +16,7 @@ CODEX_COLOR = "#2DA44E"
 CLAUDE_COLOR = "#216E39"
 CURSOR_COLOR = "#1F6FEB"
 GROK_COLOR = "#8250DF"
+WORKBUDDY_COLOR = "#E36209"
 
 
 def _json_for_html(data: Any) -> str:
@@ -185,6 +186,7 @@ def render_dashboard(data: dict[str, Any], view: dict[str, Any] | None = None) -
         <span><i class="dot" style="background:var(--claude)"></i>Claude Code</span>
         <span><i class="dot" style="background:{CURSOR_COLOR}"></i>Cursor（估算）</span>
         <span><i class="dot" style="background:{GROK_COLOR}"></i>Grok Build（估算）</span>
+        <span><i class="dot" style="background:{WORKBUDDY_COLOR}"></i>WorkBuddy</span>
         <span style="color:#9ca3af">细线是每日目标</span>
       </div>
       <div class="chart-wrap">
@@ -209,7 +211,7 @@ def render_dashboard(data: dict[str, Any], view: dict[str, Any] | None = None) -
       <div style="overflow:auto">
         <table>
           <thead>
-            <tr><th>日期</th><th>Codex</th><th>Claude Code</th><th>Cursor</th><th>Grok Build</th><th>合计</th><th>预估成本</th></tr>
+            <tr><th>日期</th><th>Codex</th><th>Claude Code</th><th>Cursor</th><th>Grok Build</th><th>WorkBuddy</th><th>合计</th><th>预估成本</th></tr>
           </thead>
           <tbody id="dailyRows"></tbody>
         </table>
@@ -227,8 +229,8 @@ def render_dashboard(data: dict[str, Any], view: dict[str, Any] | None = None) -
     window.VIEW = {inline_view};
     const data = window.USAGE_DATA;
     const view = window.VIEW || {{}};
-    const colors = {{ "Codex": "{CODEX_COLOR}", "Claude Code": "{CLAUDE_COLOR}", "Cursor": "{CURSOR_COLOR}", "Grok Build": "{GROK_COLOR}" }};
-    const tools = ["Codex", "Claude Code", "Cursor", "Grok Build"];
+    const colors = {{ "Codex": "{CODEX_COLOR}", "Claude Code": "{CLAUDE_COLOR}", "Cursor": "{CURSOR_COLOR}", "Grok Build": "{GROK_COLOR}", "WorkBuddy": "{WORKBUDDY_COLOR}" }};
+    const tools = ["Codex", "Claude Code", "Cursor", "Grok Build", "WorkBuddy"];
     const estimatedTools = new Set(["Cursor", "Grok Build"]);
 
     function trimNum(s) {{ return String(s).replace(/\\.0+$/, "").replace(/(\\.\\d*?)0+$/, "$1"); }}
@@ -312,6 +314,7 @@ def render_dashboard(data: dict[str, Any], view: dict[str, Any] | None = None) -
         <td>${{day.tools && day.tools["Claude Code"] ? fmtTokens(day.tools["Claude Code"]) : "—"}}</td>
         <td>${{day.tools && day.tools.Cursor ? fmtTokens(day.tools.Cursor) : "—"}}</td>
         <td>${{day.tools && day.tools["Grok Build"] ? fmtTokens(day.tools["Grok Build"]) : "—"}}</td>
+        <td>${{day.tools && day.tools.WorkBuddy ? fmtTokens(day.tools.WorkBuddy) : "—"}}</td>
         <td class="total">${{fmtTokens(day.total_tokens)}}</td>
         <td>${{fmtMoney(day.cost)}}</td>
       </tr>

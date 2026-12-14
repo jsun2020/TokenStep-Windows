@@ -32,6 +32,8 @@ DEFAULTS: dict[str, Any] = {
     # Windows-only: include ESTIMATED Cursor / Grok Build usage read from the local
     # agent-host session databases (neither app records real per-request usage).
     "include_agent_host_estimates": True,
+    # Windows-only: include WorkBuddy usage (REAL numbers from its session logs).
+    "include_workbuddy": True,
 }
 
 VALID_INTERVALS = {0, 60, 300, 900}
@@ -43,6 +45,7 @@ _BOOL_KEYS = (
     "require_verified_updates",
     "retain_all_history",
     "include_agent_host_estimates",
+    "include_workbuddy",
 )
 
 
