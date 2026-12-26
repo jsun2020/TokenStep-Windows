@@ -9,6 +9,7 @@ interval.
 from __future__ import annotations
 
 import datetime as dt
+import os
 import threading
 import webbrowser
 
@@ -16,7 +17,7 @@ import pystray
 from pystray import Menu, MenuItem
 
 from . import __version__
-from . import autostart, collector, energy, icon as icon_mod, paths, sharecard, updater
+from . import autostart, collector, devices, energy, icon as icon_mod, paths, sharecard, updater
 from . import settings as settings_mod
 from .settings_ui import open_settings_dialog
 
@@ -117,6 +118,10 @@ class TokenStepTray:
             MenuItem("保存今日截图…", self._on_save_screenshot),
             MenuItem("复制昨日节奏图", self._on_copy_rhythm),
             MenuItem("保存昨日节奏图…", self._on_save_rhythm),
+            Menu.SEPARATOR,
+            MenuItem("导出用量数据…", self._on_export_data),
+            MenuItem("导入其他电脑数据…", self._on_import_data),
+            MenuItem("导出月度/年度报表(CSV)…", self._on_export_report),
             Menu.SEPARATOR,
             MenuItem(
                 self._update_label,
@@ -258,8 +263,108 @@ class TokenStepTray:
 
         threading.Thread(target=runner, daemon=True).start()
 
+    # -- export / import ---------------------------------------------------
+
+    def _on_export_data(self, icon=None, item=None) -> None:
+        def runner() -> None:
+            try:
+                name = devices.device_identity()["device_name"]
+                path = self._ask_save_path(
+                    f"tokenstep-{name}-{dt.date.today().isoformat()}.json",
+                    title="导出用量数据",
+                    filetype=("TokenStep 数据", "*.json"),
+                )
+                if not path:
+                    return
+                self._refresh_once(force=True)
+                with self._lock:
+                    snapshot = self.snapshot
+                count = devices.export_usage(snapshot, path)
+                self._notify(f"已导出 {count} 台设备的数据：{path}")
+                self._reveal(path)
+            except Exception as exc:
+                collector.log_error(exc)
+                self._notify("导出失败，请稍后再试。")
+
+        threading.Thread(target=runner, daemon=True).start()
+
+    def _on_import_data(self, icon=None, item=None) -> None:
+        def runner() -> None:
+            try:
+                files = self._ask_open_paths()
+                if not files:
+                    return
+                imported: dict[str, str] = {}
+                errors = []
+                for path in files:
+                    try:
+                        for row in devices.import_usage(path):
+                            imported[row["device_id"]] = row["device_name"]
+                    except devices.ImportDataError as exc:
+                        errors.append(f"{os.path.basename(path)}：{exc}")
+                with self._lock:
+                    snapshot, settings = self.snapshot, self.settings
+                collector.write_dashboard(snapshot, settings)
+                if errors:
+                    self._notify("；".join(errors)[:240], "TokenStep 导入")
+                elif imported:
+                    self._notify(f"已合并：{'、'.join(imported.values())}", "TokenStep 导入")
+                    webbrowser.open(paths.DASHBOARD_HTML.as_uri())
+                else:
+                    self._notify("文件里只有本机数据，无需导入。", "TokenStep 导入")
+            except Exception as exc:
+                collector.log_error(exc)
+                self._notify("导入失败，请稍后再试。")
+
+        threading.Thread(target=runner, daemon=True).start()
+
+    def _on_export_report(self, icon=None, item=None) -> None:
+        def runner() -> None:
+            try:
+                path = self._ask_save_path(
+                    f"tokenstep-report-{dt.date.today().isoformat()}.csv",
+                    title="导出月度/年度报表",
+                    filetype=("CSV 表格", "*.csv"),
+                )
+                if not path:
+                    return
+                with self._lock:
+                    snapshot, settings = self.snapshot, self.settings
+                goal = int(settings.get("daily_goal_tokens", 100_000_000))
+                devices.export_report_csv(devices.statistics(snapshot, goal), path)
+                self._notify(f"已保存：{path}")
+                self._reveal(path)
+            except Exception as exc:
+                collector.log_error(exc)
+                self._notify("导出报表失败（文件是否正被 Excel 打开？）")
+
+        threading.Thread(target=runner, daemon=True).start()
+
     @staticmethod
-    def _ask_save_path(default_name: str, title: str = "保存今日截图") -> str | None:
+    def _ask_open_paths() -> list[str]:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        files = filedialog.askopenfilenames(
+            parent=root,
+            title="导入其他电脑数据（可多选）",
+            filetypes=[("TokenStep 数据", "*.json")],
+        )
+        root.destroy()
+        return list(files)
+
+    @staticmethod
+    def _ask_save_path(
+        default_name: str,
+        title: str = "保存今日截图",
+        filetype: tuple[str, str] = ("PNG 图片", "*.png"),
+    ) -> str | None:
         import os
         import tkinter as tk
         from tkinter import filedialog
@@ -275,10 +380,10 @@ class TokenStepTray:
         path = filedialog.asksaveasfilename(
             parent=root,
             title=title,
-            defaultextension=".png",
+            defaultextension=filetype[1].lstrip("*"),
             initialfile=default_name,
             initialdir=initial_dir,
-            filetypes=[("PNG 图片", "*.png")],
+            filetypes=[filetype],
         )
         root.destroy()
         return path or None

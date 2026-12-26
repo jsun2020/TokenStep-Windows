@@ -24,7 +24,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from . import agent_host, paths, workbuddy
+from . import agent_host, devices, paths, workbuddy
 
 # Codex token accounting revision (macOS 0.1.45). Bumped whenever the way Codex
 # usage is derived changes in a way that makes previously stored totals stale.
@@ -2667,15 +2667,26 @@ def build_dashboard_view(data: dict[str, Any], settings: dict[str, Any] | None =
 
 
 def write_outputs(data: dict[str, Any], settings: dict[str, Any] | None = None) -> None:
+    paths.ensure_dirs()
+    tmp_json = paths.DATA_JSON.with_suffix(".json.tmp")
+    tmp_json.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_json.replace(paths.DATA_JSON)
+    write_dashboard(data, settings)
+
+
+def write_dashboard(data: dict[str, Any], settings: dict[str, Any] | None = None) -> None:
+    """Render only the HTML (also used after importing another computer's data)."""
     from . import dashboard  # local import to avoid a cycle
 
     paths.ensure_dirs()
     view = build_dashboard_view(data, settings)
-    tmp_json = paths.DATA_JSON.with_suffix(".json.tmp")
+    try:
+        stats = devices.statistics(data, view["goal"])
+    except Exception as exc:  # the dashboard must render without the statistics
+        log_error(exc)
+        stats = None
     tmp_html = paths.DASHBOARD_HTML.with_suffix(".html.tmp")
-    tmp_json.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp_json.replace(paths.DATA_JSON)
-    tmp_html.write_text(dashboard.render_dashboard(data, view), encoding="utf-8")
+    tmp_html.write_text(dashboard.render_dashboard(data, view, stats), encoding="utf-8")
     tmp_html.replace(paths.DASHBOARD_HTML)
 
 

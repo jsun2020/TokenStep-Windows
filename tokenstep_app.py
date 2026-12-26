@@ -86,7 +86,73 @@ def _rhythm_screenshot_once() -> int:
     return 0
 
 
+def _data_command() -> int:
+    """--export FILE / --import FILE... / --report [FILE.csv] / --remove-device ID."""
+    from tokenstep import collector, devices, settings as settings_mod
+
+    command = next(a for a in sys.argv[1:] if a in _DATA_COMMANDS)
+    values = [a for a in sys.argv[sys.argv.index(command) + 1:] if not a.startswith("--")]
+    if command != "--report" and not values:
+        print(f"{command} needs an argument")
+        return 2
+    settings = settings_mod.load()
+    collector.configure_timezone(settings.get("timezone"))
+    collector.ensure_pricing_file()
+
+    if command == "--import":
+        failed = False
+        for path in values:
+            try:
+                for row in devices.import_usage(path):
+                    print(
+                        f"imported {row['device_name']} ({row['device_id']}): "
+                        f"{row['days']} days, {collector.human_tokens(row['tokens'])}"
+                    )
+            except devices.ImportDataError as exc:
+                failed = True
+                print(f"{path}: {exc}")
+        collector.write_dashboard(collector.load_snapshot_safe(), settings)
+        return 1 if failed else 0
+    if command == "--remove-device":
+        removed = devices.remove_device(values[0])
+        collector.write_dashboard(collector.load_snapshot_safe(), settings)
+        print("removed" if removed else "no such imported device")
+        return 0 if removed else 1
+
+    data, _ = collector.run_collection(settings)
+    if command == "--export":
+        count = devices.export_usage(data, values[0])
+        print(f"exported {count} device(s): {values[0]}")
+        return 0
+
+    stats = devices.statistics(data, int(settings.get("daily_goal_tokens", 100_000_000)))
+    for device in stats["devices"]:
+        print(
+            f"device {device['device_name']} ({device['device_id']}) "
+            f"{device['first_date']}..{device['last_date']}: "
+            f"{collector.human_tokens(device['tokens'])}"
+        )
+    for title, rows in (("YEAR", stats["years"]), ("MONTH", stats["months"])):
+        print(f"{title:8} tokens / cost / active / goal / daily average / peak")
+        for p in rows:
+            print(
+                f"{p['period']:8} {collector.human_tokens(p['tokens'])} / ${p['cost']:.2f} / "
+                f"{p['active_days']} / {p['goal_days']} / "
+                f"{collector.human_tokens(p['daily_average'])} / "
+                f"{p['peak_date']} {collector.human_tokens(p['peak_tokens'])}"
+            )
+    if values:
+        devices.export_report_csv(stats, values[0])
+        print(f"report saved: {values[0]}")
+    return 0
+
+
+_DATA_COMMANDS = ("--export", "--import", "--report", "--remove-device")
+
+
 def main() -> int:
+    if any(a in _DATA_COMMANDS for a in sys.argv[1:]):
+        return _data_command()
     if "--collect" in sys.argv or "print-summary" in sys.argv:
         return _collect_once()
     if "--rhythm-screenshot" in sys.argv:

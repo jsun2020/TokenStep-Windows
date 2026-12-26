@@ -37,6 +37,17 @@ folder beside it. Move or copy the whole folder, not just the .exe.
 
 ## What's new (synced from macOS)
 
+- **0.1.52** *(Windows-only)* — **Add up several computers; monthly and yearly totals.**
+  Tray menu 导出用量数据 / 导入其他电脑数据 / 导出月度/年度报表(CSV); the dashboard
+  has yearly and monthly tables over all devices (the rest of the page, the tray and
+  the share cards stay this computer only). Export on computer B, import on computer
+  A. Re-importing is safe: data is kept per device, a date keeps the larger reading,
+  and A's own data inside a file is ignored. Only dates, tool names, token counts,
+  estimated cost and the computer name are written to the file. Command line:
+  `--export FILE`, `--import FILE...`, `--report [FILE.csv]`, `--remove-device ID`.
+  Limits: if two computers count the *same* logs (a synced `.claude` / `.codex`
+  folder, or a copied `%APPDATA%\TokenStep`), that usage is counted twice; dates are
+  each computer's local dates.
 - **0.1.51** *(Windows-only)* — **WorkBuddy joins the step count — with real numbers.**
   Unlike Cursor / Grok Build, WorkBuddy (CodeBuddy-based) writes the provider's own
   usage block next to every model response in

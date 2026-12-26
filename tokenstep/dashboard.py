@@ -24,7 +24,12 @@ def _json_for_html(data: Any) -> str:
     return payload.replace("</", "<\\/")
 
 
-def render_dashboard(data: dict[str, Any], view: dict[str, Any] | None = None) -> str:
+def render_dashboard(
+    data: dict[str, Any],
+    view: dict[str, Any] | None = None,
+    stats: dict[str, Any] | None = None,
+) -> str:
+    inline_stats = _json_for_html(stats or {})
     inline_data = _json_for_html(data)
     inline_view = _json_for_html(view or {})
     generated_at = html.escape(data.get("generated_at") or "等待同步")
@@ -196,6 +201,17 @@ def render_dashboard(data: dict[str, Any], view: dict[str, Any] | None = None) -
     </section>
 
     <section class="panel">
+      <h2>年度统计（全部设备合计）</h2>
+      <div style="overflow:auto"><table id="yearTable"></table></div>
+    </section>
+
+    <section class="panel">
+      <h2>每月统计（全部设备合计）</h2>
+      <div style="overflow:auto"><table id="monthTable"></table></div>
+      <div id="deviceNote" style="margin-top:12px;color:#9ca3af;font-size:13px"></div>
+    </section>
+
+    <section class="panel">
       <h2>按客户端</h2>
       <div class="rows" id="tools"></div>
       <div class="note" id="estimateNote" style="display:none;margin-top:10px;color:#9ca3af;font-size:12px">Cursor / Grok Build 没有官方用量记录，数字由本机对话内容估算（含提示词重复发送与缓存读取），仅供参考。</div>
@@ -305,6 +321,29 @@ def render_dashboard(data: dict[str, Any], view: dict[str, Any] | None = None) -
       document.getElementById("estimateNote").style.display = "block";
     }}
     renderRows("models", data.models, row => row.model);
+
+    // Monthly / yearly totals. Device names come from imported files: escape them.
+    const stats = {inline_stats};
+    const devices = stats.devices || [];
+    function esc(s) {{
+      return String(s).replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
+    }}
+    function periodTable(id, rows, label) {{
+      const multi = devices.length > 1;
+      const head = [label, "Token", "预估成本", "活跃", "达标", "活跃日均", "峰值日"]
+        .concat(multi ? devices.map(d => esc(d.device_name) + (d.local ? "（本机）" : "")) : []);
+      const body = (rows || []).map(p => `<tr><td>${{p.period}}</td><td class="total">${{fmtTokens(p.tokens)}}</td>
+        <td>${{fmtMoney(p.cost)}}</td><td>${{p.active_days}} 天</td><td>${{p.goal_days}} 天</td>
+        <td>${{fmtTokens(p.daily_average)}}</td><td>${{p.peak_date.slice(5)}} · ${{fmtTokens(p.peak_tokens)}}</td>
+        ${{multi ? devices.map(d => `<td>${{fmtTokens(p.devices[d.device_id])}}</td>`).join("") : ""}}</tr>`).join("");
+      document.getElementById(id).innerHTML =
+        `<thead><tr>${{head.map(h => `<th>${{h}}</th>`).join("")}}</tr></thead><tbody>${{body}}</tbody>`;
+    }}
+    periodTable("yearTable", stats.years, "年份");
+    periodTable("monthTable", stats.months, "月份");
+    document.getElementById("deviceNote").innerHTML = devices.map(d =>
+      `${{esc(d.device_name)}}${{d.local ? "（本机）" : ""}}：${{d.first_date}} 至 ${{d.last_date}}，数据时间 ${{esc(d.exported_at.slice(0, 16).replace("T", " "))}}`
+    ).join("<br>") + "<br>其他电脑的数据通过托盘菜单“导入其他电脑数据”合并；页面其余部分只统计本机。";
 
     const dailyRows = document.getElementById("dailyRows");
     dailyRows.innerHTML = (data.daily || []).slice().reverse().slice(0, 45).map(day => `
